@@ -1,0 +1,39 @@
+# AGWPE-to-KISS Bridge Configuration for rmsgateway-next PAT RF Debug Harness
+# Copy to pat-testing/tncd.ini (automatically created by ./pat-testing/setup.sh)
+# Validate with: ./pat-testing/bin/tncd check -c pat-testing/tncd.ini
+
+[server]
+# AGWPE server listen address and port (matched by pat-testing/config.json agwpe.addr)
+listen_host = 127.0.0.1
+listen_port = 8000
+# Client AX.25 callsign/SSID — MUST differ from gateway K7NGS-5
+callsign = K7NGS-10
+
+# Mobilinkd Bluetooth TNC attached via RFCOMM serial port (AGWPE port 0)
+[client.0]
+name = Mobilinkd Bluetooth TNC
+type = serial
+device = /dev/rfcomm0
+serial_baudrate = 9600
+# Over-the-air 1200-baud AFSK VHF packet (drives AX.25 T1/T2 timing)
+ota_baudrate = 1200
+# Mobilinkd stays in KISS mode; do not send C0 FF C0 KISS-exit on shutdown
+send_kiss_exit = false
+
+# Alternative: Native BlueZ D-Bus Bluetooth mode (if /dev/rfcomm0 is not bound after reboot).
+# Comment out the serial lines above and uncomment below with your Mobilinkd MAC address:
+# type = bluetooth
+# bdaddr = AA:BB:CC:DD:EE:FF
+# channel = 6
+# reconnect = true
+# reconnect_delay = 5
+# reconnect_max_delay = 60
+
+# Optional per-port KISS timing parameters (10ms units) — leave commented to use
+# the values programmed into your Mobilinkd via its configuration app.
+[kiss.0]
+# tx_delay = 40
+# persistence = 63
+# slot_time = 20
+# tx_tail = 10
+# full_duplex = 0

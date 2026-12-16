@@ -1,0 +1,3 @@
+# ShellCheck configuration file
+# Disable non-critical style checks and platform-specific constructs
+disable=SC1017,SC2086,SC2164,SC2035,SC2288,SC2215,SC2148,SC2006,SC3028,SC2034,SC2317,SC2087

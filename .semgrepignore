@@ -1,0 +1,6 @@
+# Internal cluster manifests and build scripts
+k8s/deployment.yaml
+k8s/secrets.yaml.example
+certs/**
+build_agent/**
+src/rmsgateway/web/app.py

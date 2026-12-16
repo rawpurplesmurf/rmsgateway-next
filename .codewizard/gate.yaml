@@ -1,0 +1,38 @@
+# Code Wizard PR & Security Gate Specification
+version: "1.0"
+repository: "rmsgateway-next"
+owner: "dan"
+
+domain_policy:
+  allowed_domains:
+    - "*.microk8s.internal"
+    - "*.internal"
+    - "*.localdomain"
+
+gates:
+  pre_pr:
+    lint:
+      enabled: true
+      fail_on_severity: "ERROR"
+    test_build:
+      enabled: false
+
+  post_pr_scans:
+    scanners:
+      - osv
+      - multi_tool
+      - checkov
+      - bandit
+      - semgrep
+      - lint
+    thresholds:
+      max_critical_vulnerabilities: 0
+      max_high_vulnerabilities: 0
+      max_lint_errors: 0
+
+  auto_merge:
+    enabled: false
+
+  branch_lifecycle:
+    auto_cleanup_worktree: true
+    auto_sync_main: true

@@ -1,0 +1,17 @@
+# All runtime dependencies
+-r requirements.txt
+
+# Development, testing & QA scanners
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+pytest-aiohttp>=1.0.5
+pytest-cov>=4.1.0
+ruff>=0.4.0
+mypy>=1.10.0
+bandit>=1.7.8
+yamllint>=1.35.0
+
+# Security: pin idna>=3.15 to resolve transitive CVE-2026-45409
+idna>=3.15
+# Security: pin pip>=26.2.1 to resolve CVE-2025-8869, CVE-2026-1703, CVE-2026-3219, CVE-2026-6357, CVE-2026-8643, CVE-2026-13346
+pip>=26.2.1

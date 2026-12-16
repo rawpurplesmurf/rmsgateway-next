@@ -1,0 +1,49 @@
+# Version control & worktrees
+.git/
+.github/
+.gitignore
+.worktrees/
+
+# CodeWizard & scanner configuration
+.codewizard/
+.checkov.yaml
+.gitleaks.toml
+.hadolint.yaml
+.markdownlint-cli2.jsonc
+.semgrepignore
+.shellcheckrc
+.trivyignore
+.yamllint.yaml
+osv-scanner.toml
+
+# Local secrets & environment files (certs/root_ca.crt is intentionally kept)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Python virtual environments, bytecode, caches & test artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Non-runtime repository directories & tooling
+build_agent/
+docs/
+k8s/
+pat-testing/
+tests/
+*.md
+Makefile
+run_qa.sh
+requirements-dev.txt
+.DS_Store

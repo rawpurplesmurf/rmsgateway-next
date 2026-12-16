@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rmsgateway"
+version = "0.1.0"
+description = "Winlink RMS packet gateway — Direwolf KISS to Winlink CMS B2F proxy"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "aiohttp>=3.14.3",
+    "python-dotenv>=1.2.2",
+    "grpcio>=1.56.2",
+    "pyroscope-io>=0.8.0",
+    "opentelemetry-api>=1.24.0,<1.46.0",
+    "opentelemetry-sdk>=1.24.0,<1.46.0",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.24.0,<1.46.0",
+    "idna>=3.15",
+    "pip>=26.2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-aiohttp>=1.0.5",
+    "pytest-cov>=4.1.0",
+    "ruff>=0.4.0",
+    "mypy>=1.10.0",
+    "bandit>=1.7.8",
+    "yamllint>=1.35.0",
+]
+
+[project.scripts]
+rmsgateway = "rmsgateway.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rmsgateway"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["src/rmsgateway"]
+
+[tool.ruff]
+line-length = 100
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# CSS/HTML template strings inside f-strings cannot be line-wrapped
+"src/rmsgateway/web/app.py" = ["E501"]
+# Test files: inline lambdas and long lines are acceptable in test helpers
+"tests/*" = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+ignore_missing_imports = true
