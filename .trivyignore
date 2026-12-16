@@ -1,8 +1,0 @@
-# Trivy ignore rules for internal test credentials and local secrets
-gcp-service-account
-private-key
-dockerconfig-secret
-jwt-token
-k8s/deployment.yaml
-k8s/secrets.yaml.example
-certs/root_ca.crt
