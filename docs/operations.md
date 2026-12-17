@@ -65,7 +65,7 @@ For a complete standalone and dual-transport setup walkthrough, radio conditioni
 Merges to `main` automatically trigger the cluster `container-builder` webhook job, which builds and pushes `nexus.microk8s.internal:7235/dk-docker/rmsgateway-next:latest`.
 
 - **`Dockerfile` base image pinning**: Both stages pin `python:3.12-slim` to an immutable OCI index digest (`@sha256:...`). To refresh the digest after a Python security release, resolve the new `python:3.12-slim` OCI index digest from Nexus `docker-hub` (or `podman manifest inspect docker.io/library/python:3.12-slim`) and update both `FROM` lines together.
-- **Build context hygiene (`.dockerignore`)**: `.dockerignore` excludes `.git/`, `.env`, `.venv/`, `tests/`, `docs/`, `pat-testing/`, `k8s/`, and scanner configs while retaining `certs/root_ca.crt`, `requirements.txt`, and `src/`.
+- **Build context hygiene (`.dockerignore`)**: `.dockerignore` excludes `.git/`, `.env`, `.venv/`, `tests/`, `docs/`, `k8s/`, and scanner configs while retaining `certs/root_ca.crt`, `requirements.txt`, and `src/`.
 - **Registry TLS policy**: `build_agent/build_containers.sh` does not hardcode `--tls-verify=false`; Podman enforces TLS verification by default and defers to host `/etc/containers/registries.conf.d/` for pre-authorized internal mirrors (`nexus.microk8s.internal:7235` on `container-builder`). Optional `REGISTRY_TLS_VERIFY=true|false` and `REGISTRY_CERT_DIR=/path` environment overrides are supported.
 
 To test container builds locally without pushing:
@@ -320,25 +320,6 @@ sudo journalctl -u rmsgateway -f
 
 ---
 
-## RF End-to-End Debugging with Pat + Mobilinkd (`pat-testing/`)
-
-For side-by-side AX.25 v2.2 and Winlink B2F debugging over RF without relying on a phone client, use the isolated **Pat + `tncd` + Mobilinkd** harness in [`pat-testing/`](../pat-testing/README.md):
-
-```bash
-# 1. Clone official upstream la5nta/pat, la5nta/wl2k-go, and ben-kuhn/tncd and build locally
-./pat-testing/setup.sh
-
-# 2. Terminal 1: start the userspace AGWPE-to-KISS bridge on /dev/rfcomm0
-./pat-testing/run-tncd.sh
-
-# 3. Terminal 2: run an isolated RF connect to K7NGS-5 with synchronized gateway log + /frames capture
-./pat-testing/run-pat-session.sh connect
-```
-
-Each run writes both client logs (`pat-stdout.log`, `pat-events.json`, `tncd-session.log`) and gateway snapshots (`gateway.log`, `gateway-frames.json`, `gateway-sessions.json`) into a git-ignored folder under `pat-testing/captures/<timestamp>/`.
-
----
-
 ## Direwolf & RF Audio Calibration (`direwolf.localdomain`)
 
 Validated live settings for `direwolf-rmsgateway.service` (`K7NGS-5` on `144.930 MHz`, 1200-baud AFSK via SignaLink USB `card 4` / `plughw:4,0`):
@@ -358,4 +339,4 @@ TXTAIL   15
 - **ALSA Playback Level (`card 4`):** `amixer -c 4 sset PCM 100%` (`0.00 dB`, persisted via `sudo alsactl store`), matching APRS `card 1`. Levels below ~75% (`-15 dB`) fail to trigger SignaLink USB VOX PTT reliably.
 - **`DWAIT 50` (500 ms) & `TXDELAY 50` (500 ms):** Gives half-duplex HT/Mobilinkd clients clean TX-to-RX turnaround after transmitting `RR`/`REJ` frames and enough preamble for SignaLink VOX key-up.
 - **Automatic KISS Reconnect:** Restarting `direwolf-rmsgateway.service` triggers immediate EOF detection in `KissClient` and automatic reconnection within ~1 second without restarting the `rmsgateway-next` Kubernetes pod.
-- **Client RX Calibration (`pat-testing/monitor-tnc3.py`):** Use `python3 ./pat-testing/monitor-tnc3.py` over `/dev/rfcomm0` (with HT Battery Save OFF) to verify TNC3 RX levels stay out of clipping (`raw < 245`, target `~66–69%` during live `K7NGS-5` beacons, `input_gain = 0` saved to EEPROM). With these settings, live Winlink CMS checks complete in ~12 seconds with 0 retries, and multi-kilobyte (18 KB) Winlink emails transfer cleanly end-to-end.
+- **Client RX Calibration:** Keep HT Battery Save OFF and client TNC RX input levels out of clipping so live Winlink CMS checks and multi-kilobyte Winlink emails transfer cleanly end-to-end with zero retries.

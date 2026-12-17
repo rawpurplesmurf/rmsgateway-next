@@ -28,13 +28,3 @@ logs/
 .ruff_cache/
 htmlcov/
 .coverage
-
-# PAT + Mobilinkd RF debug harness (local secrets, binaries, upstream repos, captures)
-pat-testing/config.json
-pat-testing/tncd.ini
-pat-testing/.xdg/
-pat-testing/bin/
-pat-testing/src/
-pat-testing/mailbox/
-pat-testing/captures/
-pat-testing/logs/

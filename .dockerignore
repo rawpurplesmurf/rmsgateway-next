@@ -40,10 +40,8 @@ htmlcov/
 build_agent/
 docs/
 k8s/
-pat-testing/
 tests/
 *.md
 Makefile
-run_qa.sh
 requirements-dev.txt
 .DS_Store
