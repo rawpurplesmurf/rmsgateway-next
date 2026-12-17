@@ -144,6 +144,16 @@ class TestEventLog:
         assert "ProjectUltra" in entry["description"]
         assert entry["detail"] == "v0.3"
 
+    def test_record_mercury_and_ardop_entries(self):
+        el = EventLog()
+        el.record_mercury("K7NGS-5 — RF beacon (station/manual)", status="ok", detail="dial=7105000")
+        el.record_ardop("K7NGS-5 — SENDID (manual)", status="warning", detail="busy")
+        entries = el.to_list()
+        assert entries[0]["kind"] == "ardop"
+        assert entries[0]["status"] == "warning"
+        assert entries[1]["kind"] == "mercury"
+        assert entries[1]["status"] == "ok"
+
     def test_empty_log_is_still_truthy(self):
         """An empty EventLog must be truthy.
 

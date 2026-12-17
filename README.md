@@ -1,14 +1,15 @@
 # rmsgateway-next
 
-A production-grade, Python `asyncio`-based **Winlink RMS gateway** that bridges radio clients over **AX.25/KISS** (Direwolf) and/or **ProjectUltra (`ultra_tnc`)** over the network to the Winlink Common Message Server network.
+A production-grade, Python `asyncio`-based **Winlink RMS gateway** that bridges radio clients over **AX.25/KISS** (Direwolf), **ProjectUltra (`ultra_tnc`)**, **Rhizomatica Mercury (`mercuryv2`)**, and **ARDOP (`ardopcf`)** over the network to the Winlink Common Message Server network.
 
 ```
-VHF Radio Client ──RF/AX.25──► Direwolf TNC (KISS:8011) ──────────┐
-                                                                  ├──► rmsgateway-next ──TCP:8772──► Winlink CMS
-HF/VHF Client    ──RF/Ultra──► ProjectUltra ultra_tnc (:8950/8951)┘
+VHF Radio Client ──RF/AX.25───► Direwolf TNC (KISS:8011) ──────────┐
+HF/VHF Client    ──RF/Ultra───► ProjectUltra ultra_tnc (:8950/51) ─┤
+HF Client        ──RF/Mercury─► Mercury mercuryv2 (:8750/51/52) ───┼──► rmsgateway-next ──TCP:8772──► Winlink CMS
+HF Client        ──RF/ARDOP───► ARDOP ardopcf (:8535/8536) ────────┘
 ```
 
-The gateway operates as a **transparent proxy**: it accepts connected-mode sessions from radio clients on either AX.25 or ProjectUltra and pipes raw B2F payload bytes directly to and from `cms.winlink.org:8772`. Both transports can run concurrently in the same instance or be toggled independently.
+The gateway operates as a **transparent proxy**: it accepts connected-mode sessions from radio clients on AX.25, ProjectUltra, Mercury, or ARDOP and pipes raw B2F payload bytes directly to and from `cms.winlink.org:8772`. Transports can run concurrently in the same instance or be toggled independently at runtime.
 
 ---
 
@@ -17,11 +18,13 @@ The gateway operates as a **transparent proxy**: it accepts connected-mode sessi
 - **AX.25 v2.2 compliant state machine** — SABM/UA/I-frames/DISC with correct C-bit Command/Response encoding, windowed sequencing (modulo-8), and mandatory T1 (retransmit) and T3 (keepalive) timers
 - **KISS-over-TCP client** — persistent connection to Direwolf with exponential back-off reconnection (`KISS_ENABLED`)
 - **ProjectUltra (`ultra_tnc`) network TNC client** — persistent dual-socket TCP client (`cmd_port` + `data_port`), automatic `VERSION`/`MYCALL`/`BW`/`COMPRESSION`/`LISTEN ON` bootstrap, `TELEMETRY` JSON + upstream `STATS` fallback, honest `BUFFER 0` HF ARQ drain confirmation, and runtime Web UI configuration & controls (`ULTRA_ENABLED`)
+- **Rhizomatica Mercury (`mercuryv2`) network TNC client & RF beaconer** — dual-socket TCP client (`cmd_port` + `data_port`) + Broadcast KISS (`0x03`) 14-byte `STATION LAYOUT=2` (`SVC=RMS`) & `CQFRAME` RF beaconing, `CWID ON` plain-ASCII Station ID, 1.9.24 & 1.9.28+ `VERSION` compatibility, and online Winlink `ServiceCode=MERCURY` directory reporting (`MERCURY_ENABLED`)
+- **ARDOP (`ardopcf`) network TNC client & `SENDID` beaconer** — dual-socket TCP client with binary uint16 big-endian TX chunking and `[len][tag][payload]` RX deframing (`ARQ`/`IDF`/`FEC`/`ERR`), `TARGET` + `CONNECTED` pairing, active `STATE` liveness polling, periodic `SENDID` RF beacons, and Winlink `ARDOP` directory reporting (`ARDOP_ENABLED`)
+- **Multi-transport Winlink channel registration** — reports AX.25 (`Mode=0..5`), Mercury (`Mode=50/53/54`, `ServiceCode=MERCURY`), and ARDOP (`Mode=40..45`) to `api.winlink.org/channel/add?format=json` with `/channel/delete` support and API key redaction
 - **Transparent B2F proxy** — transport-agnostic `RFSession` raw byte pump between RF clients and CMS; no B2F parsing required
-- **FCC Part 97.119 station ID** — plaintext UI beacon every 9 minutes
-- **Winlink channel registration** — heartbeat to `api.winlink.org` every 30 minutes
-- **Web status dashboard** — dark-mode live dashboard with live ProjectUltra modem card, Control Panel modal, Server-Sent Events, and Prometheus `/metrics`
-- **Graceful shutdown** — SIGINT/SIGTERM drains and closes active AX.25 and ProjectUltra sessions cleanly
+- **FCC Part 97.119 station ID** — plaintext AX.25 UI beacon every 9 minutes on VHF, plus Mercury `CWID` / `STATION L2` and ARDOP `IDFrame` / `SENDID` on HF
+- **Web status dashboard** — dark-mode live dashboard with ProjectUltra, Mercury, ARDOP, and Online Winlink Channels cards, Control Panel modal, Server-Sent Events, and Prometheus `/metrics`
+- **Graceful shutdown** — SIGINT/SIGTERM drains and closes active AX.25, ProjectUltra, Mercury, and ARDOP sessions cleanly
 
 ---
 
@@ -80,7 +83,7 @@ ULTRA_COMPRESSION=false        # recommended for Winlink B2F
 ULTRA_LISTEN=true
 ```
 
-For full radio conditioning, single-client / Grid Buster yield handoff, REST API examples, and troubleshooting, see **[`docs/projectultra_guide.md`](docs/projectultra_guide.md)**.
+For full radio conditioning, single-client / Grid Buster yield handoff, REST API examples, and troubleshooting, see **[`docs/projectultra_guide.md`](docs/projectultra_guide.md)** and **[`docs/mercury_and_ardop_guide.md`](docs/mercury_and_ardop_guide.md)**.
 
 ### 3. Run
 

@@ -149,7 +149,7 @@ class TestChannelReporter:
         assert "MYAPIKEY123" in captured_url[0]
 
     @pytest.mark.asyncio
-    async def test_report_uses_baud_rate_as_mode(self):
+    async def test_report_uses_winlink_mode_mapping_for_packet_baud(self):
         cfg = _make_config(baud_rate=9600)
         reporter = ChannelReporter(cfg)
 
@@ -157,7 +157,7 @@ class TestChannelReporter:
 
         mock_resp = AsyncMock()
         mock_resp.status = 200
-        mock_resp.text = AsyncMock(return_value="OK")
+        mock_resp.text = AsyncMock(return_value="{}")
         mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
         mock_resp.__aexit__ = AsyncMock(return_value=False)
 
@@ -174,8 +174,10 @@ class TestChannelReporter:
         with patch("rmsgateway.cms.channel.aiohttp.ClientSession", return_value=mock_session):
             await reporter._report()
 
-        assert "Mode=9600" in captured_url[0]
+        # Winlink ModeMappings enum: Packet9600 = 3, Baud = 9600, format = json
+        assert "Mode=3" in captured_url[0]
         assert "Baud=9600" in captured_url[0]
+        assert "format=json" in captured_url[0]
 
     @pytest.mark.asyncio
     async def test_stop_prevents_further_runs(self):

@@ -2,7 +2,7 @@
 
 ## Overview
 
-`rmsgateway-next` is a transparent Layer-2 proxy that connects Winlink radio clients (via **AX.25/KISS** over Direwolf and/or **ProjectUltra `ultra_tnc`** over TCP) to the Winlink Common Message Server (CMS) over the internet. Both transports implement the shared `RFSession` protocol (`src/rmsgateway/transport.py`), allowing `ProxySession` to pipe raw Winlink B2F bytes bidirectionally without duplicating CMS logic.
+`rmsgateway-next` is a transparent Layer-2 proxy that connects Winlink radio clients (via **AX.25/KISS** over Direwolf, **ProjectUltra `ultra_tnc`**, **Rhizomatica Mercury `mercuryv2`**, and/or **ARDOP `ardopcf`** over TCP) to the Winlink Common Message Server (CMS) over the internet. All transports implement the shared `RFSession` protocol (`src/rmsgateway/transport.py`), allowing `ProxySession` to pipe raw Winlink B2F bytes bidirectionally without duplicating CMS logic.
 
 ## Data Flow
 
@@ -85,11 +85,29 @@ The KISS client calls an `on_frame` callback (or populates a queue) for each rec
 
 An inactivity timeout (300 seconds) protects against hung sessions. When CMS closes TCP cleanly (e.g. immediately after sending `FQ\r`), the proxy drains outbound RF buffers (`15 s` AX.25 / `90 s` ProjectUltra) and waits briefly for peer disconnect (`3 s` AX.25 / `10 s` ProjectUltra) before tearing down the link.
 
-### `cms/` — CMS Channel Registration
+### `mercury/` — Rhizomatica Mercury (`mercuryv2`) Network TNC & RF Beacon Layer
 
-`ChannelReporter` POSTs a heartbeat to the Winlink channel database every 30 minutes using an HTTP GET request equivalent to LinBPQ's `WL2KREPORT` statement. This keeps the gateway visible on the Winlink RMS map.
+| Module | Role |
+|---|---|
+| `__init__.py` | Exact 14-byte `STATION LAYOUT=2` (`SVC=RMS`) base-40 callsign + dial Hz + grid encoder/decoder, KISS `0x03` framing, Mercury BITRATE mode table, control-port line parsers, and `MercuryTelemetry` |
+| `client.py` | `MercuryClient` — dual-socket TCP client (`cmd` + `data`) + Broadcast KISS RF beaconer supporting `station`, `cqframe`, `native`, and `off` modes, 1.9.24 & 1.9.28+ `VERSION` parsing, `CWID ON/OFF`, 95 s `IAMALIVE` watchdog, and `SharedRigInterlock` coordination |
+| `session.py` | `MercurySession` — `RFSession` adapter with `4096`-byte coalescing, `120 s` slow-HF ARQ drain budget, `BUFFER 0` confirmation, and `DISCONNECT`/`ABORT` teardown |
 
-The endpoint is `http://api.winlink.org/channel/add` with station parameters as query string values. The `Mode` field is the baud rate as a plain integer string (e.g. `1200`).
+### `ardop/` — ARDOP (`ardopcf`) Network TNC & `SENDID` Layer
+
+| Module | Role |
+|---|---|
+| `__init__.py` | `uint16 BE` TX chunk framing (`<= 1024 B`), streaming `[uint16 BE len][3B tag][payload]` `ArdopDataDeframer` (`ARQ`/`IDF`/`FEC`/`ERR`), command reply matching + `FAULT` detection, and `ArdopTelemetry` |
+| `client.py` | `ArdopClient` — dual-socket TCP client (`cmd` + `data`) bootstrapping `INITIALIZE`/`VERSION`/`PROTOCOLMODE ARQ`/`MYCALL`/`MYAUX`/`GRIDSQUARE`/`ARQBW`/`ARQTIMEOUT`/`CWID`/`BUSYDET`/`DRIVELEVEL`/`LISTEN`, pairing `TARGET` with 2-arg `CONNECTED`, active `STATE` liveness polling, and `SENDID` RF beaconing |
+| `session.py` | `ArdopSession` — `RFSession` adapter with `2048`-byte coalescing, `90 s` drain budget with active `BUFFER` poll fallback, and `DISCONNECT`/`ABORT` teardown |
+
+### `interlock.py` — Shared-Rig Interlock
+
+`SharedRigInterlock` coordinates active session ownership and PTT across transports sharing a non-empty `rig_group` name (preventing idle RF beacons from transmitting while a sibling modem on the same transceiver is active).
+
+### `cms/` — Multi-Transport CMS Channel Registration
+
+`ChannelReporter` sends heartbeats every 30 minutes to `http://api.winlink.org/channel/add?format=json` using Winlink's official `ModeMappings` integer enum across all enabled transports: AX.25 Packet (`Mode=0..5`, `ServiceCode=PUBLIC`), Mercury (`Mode=50/53/54`, `ServiceCode=MERCURY`, `Baud=0`), and ARDOP (`Mode=40..45`, `ServiceCode=PUBLIC`, `Baud=0`). It also supports channel deregistration via `POST /channel/delete?format=json` and scrubs `CMS_API_KEY` from all logs.
 
 ### `station_id.py` — FCC Station Identification
 

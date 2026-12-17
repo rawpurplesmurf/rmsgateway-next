@@ -227,3 +227,167 @@ class TestTopLevelConfig:
         assert cfg.web.port == 8080
         assert cfg.ultra.enabled is False
         assert cfg.ultra.callsign == "W1AW-5"
+        assert cfg.mercury.enabled is False
+        assert cfg.mercury.callsign == "W1AW-5"
+        assert cfg.ardop.enabled is False
+        assert cfg.ardop.callsign == "W1AW-5"
+
+
+class TestMercuryConfig:
+    def test_defaults(self):
+        with patch.dict(os.environ, {"GATEWAY_CALLSIGN": "K7NGS-5"}, clear=True):
+            import rmsgateway.config as m
+
+            cfg = m.MercuryConfig.from_env()
+        assert cfg.enabled is False
+        assert cfg.host == "127.0.0.1"
+        assert cfg.port == 8300
+        assert cfg.effective_data_port == 8301
+        assert cfg.effective_bcast_port == 8100
+        assert cfg.callsign == "K7NGS-5"
+        assert cfg.bandwidth_hz == 2300
+        assert cfg.cwid is True
+        assert cfg.busy_detect is False
+        assert cfg.service_code == "MERCURY"
+        assert cfg.beacon_mode == "station"
+        assert cfg.beacon_interval_secs == 900
+
+    def test_overrides_and_non_default_bcast_port(self):
+        env = {
+            "GATEWAY_CALLSIGN": "K7NGS-5",
+            "MERCURY_ENABLED": "true",
+            "MERCURY_HOST": "shack.localdomain",
+            "MERCURY_PORT": "8750",
+            "MERCURY_CALLSIGN": "k7ngs-5",
+            "MERCURY_SECONDARY_CALLSIGNS": "K7NGS-10, W1AW-1",
+            "MERCURY_BANDWIDTH_HZ": "500",
+            "MERCURY_CWID": "false",
+            "MERCURY_BUSY_DETECT": "true",
+            "MERCURY_FREQUENCY_HZ": "7106500",
+            "MERCURY_POWER_WATTS": "25",
+            "MERCURY_SERVICE_CODE": "mercury",
+            "MERCURY_CHANNEL_REPORT_ENABLED": "true",
+            "MERCURY_BEACON_ENABLED": "true",
+            "MERCURY_BEACON_MODE": "cqframe",
+            "MERCURY_BEACON_INTERVAL_SECS": "100",
+            "MERCURY_RIG_GROUP": "ft991",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            import rmsgateway.config as m
+
+            cfg = m.MercuryConfig.from_env()
+        assert cfg.enabled is True
+        assert cfg.host == "shack.localdomain"
+        assert cfg.port == 8750
+        assert cfg.effective_data_port == 8751
+        assert cfg.effective_bcast_port == 8752
+        assert cfg.secondary_callsigns == ("K7NGS-10", "W1AW-1")
+        assert cfg.bandwidth_hz == 500
+        assert cfg.cwid is False
+        assert cfg.busy_detect is True
+        assert cfg.frequency_hz == 7_106_500
+        assert cfg.power_watts == 25
+        assert cfg.channel_report_enabled is True
+        assert cfg.beacon_enabled is True
+        assert cfg.beacon_mode == "cqframe"
+        assert cfg.beacon_interval_secs == 300  # clamped to 300s floor
+        assert cfg.rig_group == "ft991"
+
+    def test_invalid_bandwidth_and_beacon_mode_raise(self):
+        import rmsgateway.config as m
+
+        with (
+            patch.dict(os.environ, {"MERCURY_BANDWIDTH_HZ": "1200"}, clear=True),
+            pytest.raises(ValueError, match="MERCURY_BANDWIDTH_HZ"),
+        ):
+            m.MercuryConfig.from_env()
+
+        with (
+            patch.dict(os.environ, {"MERCURY_BEACON_MODE": "bogus"}, clear=True),
+            pytest.raises(ValueError, match="MERCURY_BEACON_MODE"),
+        ):
+            m.MercuryConfig.from_env()
+
+
+class TestArdopConfig:
+    def test_defaults(self):
+        with patch.dict(
+            os.environ,
+            {"GATEWAY_CALLSIGN": "K7NGS-5", "GATEWAY_GRID_SQUARE": "CN86rx"},
+            clear=True,
+        ):
+            import rmsgateway.config as m
+
+            cfg = m.ArdopConfig.from_env()
+        assert cfg.enabled is False
+        assert cfg.port == 8515
+        assert cfg.effective_data_port == 8516
+        assert cfg.callsign == "K7NGS-5"
+        assert cfg.grid_square == "CN86RX"
+        assert cfg.arq_bw == "2000MAX"
+        assert cfg.arq_timeout_secs == 90
+        assert cfg.cwid == "TRUE"
+        assert cfg.busydet == 5
+        assert cfg.drivelevel is None
+        assert cfg.service_code == "PUBLIC"
+
+    def test_overrides_and_validation(self):
+        env = {
+            "GATEWAY_CALLSIGN": "K7NGS-5",
+            "ARDOP_ENABLED": "true",
+            "ARDOP_HOST": "shack.localdomain",
+            "ARDOP_PORT": "8535",
+            "ARDOP_DATA_PORT": "8599",
+            "ARDOP_AUX_CALLSIGNS": "K7NGS-10",
+            "ARDOP_GRID_SQUARE": "CN86rx",
+            "ARDOP_ARQ_BW": "500MAX",
+            "ARDOP_ARQ_TIMEOUT_SECS": "120",
+            "ARDOP_CWID": "ONOFF",
+            "ARDOP_BUSYDET": "7",
+            "ARDOP_DRIVELEVEL": "85",
+            "ARDOP_FREQUENCY_HZ": "7106500",
+            "ARDOP_CHANNEL_REPORT_ENABLED": "true",
+            "ARDOP_BEACON_ENABLED": "true",
+            "ARDOP_BEACON_INTERVAL_SECS": "600",
+            "ARDOP_RIG_GROUP": "ft991",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            import rmsgateway.config as m
+
+            cfg = m.ArdopConfig.from_env()
+        assert cfg.enabled is True
+        assert cfg.effective_data_port == 8599
+        assert cfg.aux_callsigns == ("K7NGS-10",)
+        assert cfg.arq_bw == "500MAX"
+        assert cfg.cwid == "ONOFF"
+        assert cfg.busydet == 7
+        assert cfg.drivelevel == 85
+        assert cfg.channel_report_enabled is True
+        assert cfg.beacon_enabled is True
+
+    def test_invalid_bw_and_cwid_raise(self):
+        import rmsgateway.config as m
+
+        with (
+            patch.dict(os.environ, {"ARDOP_ARQ_BW": "3000MAX"}, clear=True),
+            pytest.raises(ValueError, match="ARDOP_ARQ_BW"),
+        ):
+            m.ArdopConfig.from_env()
+
+        with (
+            patch.dict(os.environ, {"ARDOP_CWID": "MAYBE"}, clear=True),
+            pytest.raises(ValueError, match="ARDOP_CWID"),
+        ):
+            m.ArdopConfig.from_env()
+
+    def test_mercury_channel_report_requires_cms_api_key(self):
+        env = {
+            "GATEWAY_CALLSIGN": "K7NGS-5",
+            "CHANNEL_REPORT_ENABLED": "false",
+            "MERCURY_CHANNEL_REPORT_ENABLED": "true",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            import rmsgateway.config as m
+
+            with pytest.raises(OSError, match="CMS_API_KEY"):
+                m.CmsConfig.from_env()

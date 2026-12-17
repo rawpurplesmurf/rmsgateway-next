@@ -1,6 +1,7 @@
 """
-Transport-agnostic RF session protocol shared by AX.25 (Direwolf KISS)
-and ProjectUltra (ultra_tnc) transports.
+Transport-agnostic RF session protocol shared by AX.25 (Direwolf KISS),
+ProjectUltra (`ultra_tnc`), Rhizomatica Mercury (`mercuryv2`), and ARDOP
+(`ardopcf`) transports.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ class RFSession(Protocol):
 
     @property
     def transport_name(self) -> str:
-        """Short identifier for this transport ('ax25' or 'projectultra')."""
+        """Short identifier for this transport ('ax25', 'projectultra', 'mercury', 'ardop')."""
         ...
 
     @property

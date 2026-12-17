@@ -45,6 +45,17 @@ Connects `rmsgateway-next` over TCP to a remote or local ProjectUltra `ultra_tnc
 
 ---
 
+## Rhizomatica Mercury (`mercuryv2`) & ARDOP (`ardopcf`)
+
+See `.env.example` and [`docs/mercury_and_ardop_guide.md`](mercury_and_ardop_guide.md) for full `MERCURY_*` and `ARDOP_*` configuration tables, Winlink `ModeMappings` enums, RF beacon modes (`station` / `cqframe` / `native` / `off`, ARDOP `SENDID`), and `MERCURY_RIG_GROUP` / `ARDOP_RIG_GROUP` interlock setup.
+
+Key environment variables:
+
+- **Mercury**: `MERCURY_ENABLED`, `MERCURY_HOST`, `MERCURY_PORT` (`8300` default / `8750` FT-991), `MERCURY_DATA_PORT`, `MERCURY_BCAST_PORT` (`8100` when port=8300 else `port+2`), `MERCURY_CALLSIGN`, `MERCURY_SECONDARY_CALLSIGNS`, `MERCURY_BANDWIDTH_HZ` (`500`/`2300`/`2750`), `MERCURY_LISTEN`, `MERCURY_CWID`, `MERCURY_BUSY_DETECT`, `MERCURY_FREQUENCY_HZ` (RF center Hz), `MERCURY_POWER_WATTS`, `MERCURY_SERVICE_CODE` (`MERCURY`), `MERCURY_CHANNEL_REPORT_ENABLED`, `MERCURY_BEACON_ENABLED`, `MERCURY_BEACON_MODE` (`station`), `MERCURY_BEACON_INTERVAL_SECS` (`900`, min `300`), `MERCURY_RIG_GROUP`.
+- **ARDOP**: `ARDOP_ENABLED`, `ARDOP_HOST`, `ARDOP_PORT` (`8515` default / `8535` FT-991), `ARDOP_DATA_PORT`, `ARDOP_CALLSIGN`, `ARDOP_AUX_CALLSIGNS`, `ARDOP_GRID_SQUARE`, `ARDOP_ARQ_BW` (`2000MAX`, etc.), `ARDOP_ARQ_TIMEOUT_SECS` (`90`), `ARDOP_CWID` (`TRUE`/`ONOFF`/`FALSE`), `ARDOP_BUSYDET` (`0..10`), `ARDOP_DRIVELEVEL`, `ARDOP_LISTEN`, `ARDOP_FREQUENCY_HZ` (RF center Hz), `ARDOP_POWER_WATTS`, `ARDOP_SERVICE_CODE` (`PUBLIC`), `ARDOP_CHANNEL_REPORT_ENABLED`, `ARDOP_BEACON_ENABLED`, `ARDOP_BEACON_INTERVAL_SECS` (`900`, min `300`), `ARDOP_RIG_GROUP`.
+
+---
+
 ## Station Info (Channel Registration)
 
 These values are reported to the Winlink station database every 30 minutes, equivalent to LinBPQ's `WL2KREPORT` statement.
@@ -53,7 +64,7 @@ These values are reported to the Winlink station database every 30 minutes, equi
 |---|---|---|---|
 | `GATEWAY_GRID_SQUARE` | | `AA00` | 4 or 6 character Maidenhead grid locator (e.g. `CN86rx`). |
 | `GATEWAY_FREQUENCY_HZ` | | `144900000` | Operating frequency in Hz (e.g. `144930000` for 144.930 MHz). |
-| `GATEWAY_BAUD_RATE` | | `1200` | Baud rate. Used as both the `Mode` and `Baud` fields in the WL2K channel registration API. Valid values: `300`, `1200`, `2400`, `4800`, `9600`. |
+| `GATEWAY_BAUD_RATE` | | `1200` | Baud rate (`300`, `1200`, `2400`, `4800`, `9600`, `19200`, `38400`). Automatically mapped to Winlink's `ModeMappings` integer enum (`0..5`) while passing the baud rate in `Baud`. |
 | `GATEWAY_POWER_WATTS` | | `50` | Transmitter power in watts. |
 | `GATEWAY_ANTENNA_HEIGHT_FT` | | `20` | Antenna height above average terrain in feet. |
 | `GATEWAY_ANTENNA_GAIN_DB` | | `0` | Antenna gain in dBd. |

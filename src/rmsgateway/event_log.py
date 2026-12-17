@@ -3,8 +3,11 @@ Event log — rolling buffer of notable gateway events shown in the dashboard.
 
 Captures two kinds of events:
 
-  BEACON       — AX.25 UI station-ID frame transmitted over RF (FCC §97.119)
-  CHANNEL_REG  — Winlink API channel registration heartbeat result
+  BEACON       — RF station-ID or gateway beacon transmitted over RF (FCC §97.119)
+  CHANNEL_REG  — Winlink API channel registration / deletion result
+  ULTRA        — ProjectUltra TNC lifecycle and session events
+  MERCURY      — Rhizomatica Mercury TNC lifecycle, session, and RF beacon events
+  ARDOP        — ARDOP (ardopcf) TNC lifecycle, session, and SENDID beacon events
 
 Each event records:
   - Wallclock timestamp
@@ -32,7 +35,7 @@ class EventEntry:
     """One gateway event snapshot."""
 
     ts: float          # time.time() at occurrence
-    kind: str          # "beacon" | "channel_reg" | "ultra"
+    kind: str          # "beacon" | "channel_reg" | "ultra" | "mercury" | "ardop"
     status: str        # "ok" | "error" | "warning"
     description: str   # one-line human summary
     detail: str = ""   # extra context (HTTP status, error message, …)
@@ -95,16 +98,25 @@ class EventLog:
         http_status: int | None = None,
         success: bool = True,
         error: str = "",
+        mode_label: str = "",
+        service_code: str = "",
     ) -> None:
         """Record a Winlink channel registration event."""
         with contextlib.suppress(Exception):
             freq_mhz = freq_hz / 1_000_000
+            mode_suffix = f" [{mode_label}]" if mode_label else ""
+            svc_tag = f" {service_code}" if service_code and service_code != "PUBLIC" else ""
             if success:
-                detail = f"HTTP {http_status}" if http_status else ""
-                description = f"{callsign} @ {freq_mhz:.4f} MHz → {host}"
+                parts: list[str] = []
+                if http_status:
+                    parts.append(f"HTTP {http_status}")
+                if mode_label:
+                    parts.append(f"{mode_label}{svc_tag}")
+                detail = " · ".join(parts)
+                description = f"{callsign}{mode_suffix} @ {freq_mhz:.4f} MHz → {host}"
             else:
                 detail = error or (f"HTTP {http_status}" if http_status else "unknown error")
-                description = f"{callsign} registration failed"
+                description = f"{callsign}{mode_suffix} registration failed"
             self._log.append(EventEntry(
                 ts=time.time(),
                 kind="channel_reg",
@@ -125,6 +137,40 @@ class EventLog:
             self._log.append(EventEntry(
                 ts=time.time(),
                 kind="ultra",
+                status=status if status in ("ok", "warning", "error") else "ok",
+                description=description,
+                detail=detail,
+            ))
+
+    def record_mercury(
+        self,
+        description: str,
+        *,
+        status: str = "ok",
+        detail: str = "",
+    ) -> None:
+        """Record a Rhizomatica Mercury TNC lifecycle, session, or RF beacon event."""
+        with contextlib.suppress(Exception):
+            self._log.append(EventEntry(
+                ts=time.time(),
+                kind="mercury",
+                status=status if status in ("ok", "warning", "error") else "ok",
+                description=description,
+                detail=detail,
+            ))
+
+    def record_ardop(
+        self,
+        description: str,
+        *,
+        status: str = "ok",
+        detail: str = "",
+    ) -> None:
+        """Record an ARDOP (ardopcf) TNC lifecycle, session, or SENDID beacon event."""
+        with contextlib.suppress(Exception):
+            self._log.append(EventEntry(
+                ts=time.time(),
+                kind="ardop",
                 status=status if status in ("ok", "warning", "error") else "ok",
                 description=description,
                 detail=detail,

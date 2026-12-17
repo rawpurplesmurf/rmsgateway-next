@@ -110,7 +110,7 @@ class SessionStats:
 
 
 class ProxySession:
-    """Transparent B2F proxy bridging an RF client (AX.25 or ProjectUltra) to Winlink CMS."""
+    """Transparent B2F proxy bridging an RF client (AX.25, ProjectUltra, Mercury, ARDOP) to CMS."""
 
     def __init__(
         self,
@@ -173,7 +173,9 @@ class ProxySession:
             "cms.port": self.cms_port,
         }
         if self.stats.bandwidth_hz is not None:
-            span_attrs["ultra.bandwidth_hz"] = self.stats.bandwidth_hz
+            span_attrs["rf.bandwidth_hz"] = self.stats.bandwidth_hz
+            if self.stats.transport == "projectultra":
+                span_attrs["ultra.bandwidth_hz"] = self.stats.bandwidth_hz
         with trace_operation(
             "rmsgateway.b2f.session",
             span_attrs,
@@ -192,9 +194,15 @@ class ProxySession:
                 span.set_attribute("b2f.bytes_rf_to_cms", self.stats.bytes_rf_to_cms)
                 span.set_attribute("b2f.bytes_cms_to_rf", self.stats.bytes_cms_to_rf)
                 if self.stats.snr_db is not None:
-                    span.set_attribute("ultra.snr_db", self.stats.snr_db)
+                    span.set_attribute("rf.snr_db", self.stats.snr_db)
+                    if self.stats.transport == "projectultra":
+                        span.set_attribute("ultra.snr_db", self.stats.snr_db)
+                if self.stats.bitrate_bps is not None:
+                    span.set_attribute("rf.bitrate_bps", self.stats.bitrate_bps)
                 if self.stats.waveform is not None:
-                    span.set_attribute("ultra.waveform", self.stats.waveform)
+                    span.set_attribute("rf.waveform", self.stats.waveform)
+                    if self.stats.transport == "projectultra":
+                        span.set_attribute("ultra.waveform", self.stats.waveform)
                 await self._teardown()
 
     # ── Internal Helpers ─────────────────────────────────────────────────────

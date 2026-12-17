@@ -259,6 +259,90 @@ GATEWAY_GAUGE_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "Current ProjectUltra unacknowledged TX buffer depth in bytes",
         "By",
     ),
+    (
+        "rmsgateway_mercury_enabled",
+        "mercury_enabled",
+        "1 when Rhizomatica Mercury network TNC transport is enabled",
+        "1",
+    ),
+    (
+        "rmsgateway_mercury_connected",
+        "mercury_connected",
+        "1 when Mercury control and data TCP links are connected",
+        "1",
+    ),
+    (
+        "rmsgateway_mercury_listening",
+        "mercury_listening",
+        "1 when Mercury TNC is listening for incoming RF calls",
+        "1",
+    ),
+    (
+        "rmsgateway_mercury_ptt",
+        "mercury_ptt",
+        "1 when Mercury TNC PTT is actively keyed",
+        "1",
+    ),
+    (
+        "rmsgateway_mercury_busy",
+        "mercury_busy",
+        "1 when Mercury channel busy detector reports busy",
+        "1",
+    ),
+    (
+        "rmsgateway_mercury_snr_db",
+        "mercury_snr_db",
+        "Latest Mercury RF channel SNR in dB",
+        "dB",
+    ),
+    (
+        "rmsgateway_mercury_bitrate_bps",
+        "mercury_bitrate_bps",
+        "Latest Mercury data rate in bps",
+        "bit/s",
+    ),
+    (
+        "rmsgateway_mercury_tx_backlog_bytes",
+        "mercury_tx_backlog_bytes",
+        "Current Mercury unacknowledged TX buffer depth in bytes",
+        "By",
+    ),
+    (
+        "rmsgateway_ardop_enabled",
+        "ardop_enabled",
+        "1 when ARDOP (ardopcf) network TNC transport is enabled",
+        "1",
+    ),
+    (
+        "rmsgateway_ardop_connected",
+        "ardop_connected",
+        "1 when ARDOP command and data TCP links are connected",
+        "1",
+    ),
+    (
+        "rmsgateway_ardop_listening",
+        "ardop_listening",
+        "1 when ARDOP TNC is listening for incoming ARQ calls",
+        "1",
+    ),
+    (
+        "rmsgateway_ardop_ptt",
+        "ardop_ptt",
+        "1 when ARDOP TNC PTT is actively keyed",
+        "1",
+    ),
+    (
+        "rmsgateway_ardop_busy",
+        "ardop_busy",
+        "1 when ARDOP channel busy detector reports busy",
+        "1",
+    ),
+    (
+        "rmsgateway_ardop_tx_backlog_bytes",
+        "ardop_tx_backlog_bytes",
+        "Current ARDOP unacknowledged TX buffer depth in bytes",
+        "By",
+    ),
 )
 
 GATEWAY_COUNTER_SPECS: tuple[tuple[str, str, str, str], ...] = (
@@ -327,6 +411,54 @@ GATEWAY_COUNTER_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "ultra_bytes_tx_total",
         "Total raw payload bytes transmitted to ProjectUltra data port",
         "By",
+    ),
+    (
+        "rmsgateway_mercury_sessions_total",
+        "mercury_sessions_total",
+        "Total inbound Mercury RF sessions accepted",
+        "1",
+    ),
+    (
+        "rmsgateway_mercury_bytes_rx_total",
+        "mercury_bytes_rx_total",
+        "Total raw payload bytes received from Mercury data port",
+        "By",
+    ),
+    (
+        "rmsgateway_mercury_bytes_tx_total",
+        "mercury_bytes_tx_total",
+        "Total raw payload bytes transmitted to Mercury data port",
+        "By",
+    ),
+    (
+        "rmsgateway_mercury_beacons_tx_total",
+        "mercury_beacons_tx_total",
+        "Total Mercury RF gateway beacons transmitted",
+        "1",
+    ),
+    (
+        "rmsgateway_ardop_sessions_total",
+        "ardop_sessions_total",
+        "Total inbound ARDOP RF sessions accepted",
+        "1",
+    ),
+    (
+        "rmsgateway_ardop_bytes_rx_total",
+        "ardop_bytes_rx_total",
+        "Total ARQ payload bytes received from ARDOP data port",
+        "By",
+    ),
+    (
+        "rmsgateway_ardop_bytes_tx_total",
+        "ardop_bytes_tx_total",
+        "Total ARQ payload bytes transmitted to ARDOP data port",
+        "By",
+    ),
+    (
+        "rmsgateway_ardop_beacons_tx_total",
+        "ardop_beacons_tx_total",
+        "Total ARDOP SENDID RF beacons transmitted",
+        "1",
     ),
 )
 

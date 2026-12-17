@@ -47,7 +47,7 @@ kubectl -n hamradio rollout status deployment/rmsgateway-next
 `k8s/deployment.yaml` also deploys `NetworkPolicy/rmsgateway-next-network-policy`, restricting:
 
 - **Ingress (TCP `8080`)**: only the MicroK8s nginx ingress controller (`ingress` namespace, `name=nginx-ingress-microk8s`) and the cluster OpenTelemetry collector (`house` namespace, `app=otel-collector`).
-- **Egress**: cluster DNS (`53/UDP+TCP`), Direwolf KISS (`8011/TCP`) and ProjectUltra `ultra_tnc` (`8300–8301/TCP`, `8910–8961/TCP`, including FT-991 `8950/8951`) on the shack LAN (`192.168.0.0/23`), OTel (`4317/TCP`) & Pyroscope (`4040/TCP`), and public-internet Winlink CMS/API endpoints (`8772`, `80`, `443`, `8778/TCP`, excluding RFC1918 subnets).
+- **Egress**: cluster DNS (`53/UDP+TCP`), Direwolf KISS (`8011/TCP`), ProjectUltra `ultra_tnc` (`8300–8301/TCP`, `8910–8961/TCP`), Rhizomatica Mercury (`8100/TCP`, `8710–8762/TCP`), and ARDOP `ardopcf` (`8515–8556/TCP`) on the shack LAN (`192.168.0.0/23`), OTel (`4317/TCP`) & Pyroscope (`4040/TCP`), and public-internet Winlink CMS/API endpoints (`8772`, `80`, `443`, `8778/TCP`, excluding RFC1918 subnets).
 
 ### ProjectUltra (`ultra_tnc`) Network Modem & Grid Buster Coexistence
 
@@ -58,7 +58,7 @@ kubectl -n hamradio rollout status deployment/rmsgateway-next
 3. Enable `ULTRA_ENABLED=true` in `rmsgateway-next` (via `k8s/deployment.yaml` `ConfigMap` or the Web UI Control Panel). Verify `GET /api/ultra/status` reports `connected: true`, `cmd_connected: true`, `data_connected: true`, and `telemetry.listen: true`.
 4. To return the radio to Grid Buster interactive chat/file transfer, disable ProjectUltra in `rmsgateway-next` (or set `ULTRA_ENABLED=false`) and click **Reclaim TNC** in Grid Buster.
 
-For a complete standalone and dual-transport setup walkthrough, radio conditioning checklist, REST API examples, and troubleshooting guide, see [`docs/projectultra_guide.md`](projectultra_guide.md).
+For a complete standalone and dual-transport setup walkthrough, radio conditioning checklist, REST API examples, and troubleshooting guide, see [`docs/projectultra_guide.md`](projectultra_guide.md) and [`docs/mercury_and_ardop_guide.md`](mercury_and_ardop_guide.md).
 
 ### Container Build (`build_agent/build_containers.sh`)
 
@@ -117,7 +117,15 @@ Access at `http://<host>:8080` (default).
 | `/api/ultra/status` | JSON | Live ProjectUltra TNC connection, telemetry (`SNR`, `PHY bps`, `PTT`, `BUSY`, `TX backlog`), and counters |
 | `/api/ultra/config` | JSON (`POST`) | Update runtime ProjectUltra host/ports/callsign/bandwidth/enablement |
 | `/api/ultra/action` | JSON (`POST`) | Trigger `reconnect`, `listen_on`, `listen_off`, `disconnect`, or `abort` |
-| `/metrics` | Prometheus | Plain-text metrics for scraping |
+| `/api/mercury/status` | JSON | Live Mercury TNC connection, telemetry (`SNR`, `bitrate`, `waveform`, `PTT`, `BUSY`, `TX backlog`), and RF beacon counters |
+| `/api/mercury/config` | JSON (`POST`) | Update runtime Mercury host/ports/callsign/bandwidth/online & RF beacon settings |
+| `/api/mercury/action` | JSON (`POST`) | Trigger `reconnect`, `listen_on`, `listen_off`, `beacon_now`, `disconnect`, or `abort` |
+| `/api/ardop/status` | JSON | Live ARDOP (`ardopcf`) connection, telemetry (`state`, `INPUTPEAKS`, `PTT`, `BUSY`, `TX backlog`), and `SENDID` counters |
+| `/api/ardop/config` | JSON (`POST`) | Update runtime ARDOP host/ports/callsign/grid/ARQBW/CWID/online & RF beacon settings |
+| `/api/ardop/action` | JSON (`POST`) | Trigger `reconnect`, `listen_on`, `listen_off`, `send_id`, `disconnect`, or `abort` |
+| `/api/channels` | JSON | Active and recently reported Winlink public directory channels across all transports |
+| `/api/channel/delete` | JSON (`POST`) | Deregister a Winlink public directory channel entry (`POST /channel/delete?format=json`) |
+| `/metrics` | Prometheus | Plain-text metrics for scraping (includes `rmsgateway_mercury_*` and `rmsgateway_ardop_*`) |
 
 ### Available Prometheus & OpenTelemetry Metrics
 

@@ -603,3 +603,262 @@ class TestProjectUltraWebEndpoints:
         # Mutating endpoints return 503
         assert (await client.post("/api/ultra/config", json={"enabled": True})).status == 503
         assert (await client.post("/api/ultra/action", json={"action": "reconnect"})).status == 503
+
+
+class TestMercuryArdopAndChannelsWebEndpoints:
+    @pytest.mark.asyncio
+    async def test_mercury_ardop_channels_and_metrics(self):
+        from unittest.mock import AsyncMock
+
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from rmsgateway.ardop.client import ArdopClient
+        from rmsgateway.cms.channel import ChannelReporter
+        from rmsgateway.config import (
+            ArdopConfig,
+            CmsConfig,
+            Config,
+            DirewolfConfig,
+            GatewayConfig,
+            MercuryConfig,
+            WebConfig,
+        )
+        from rmsgateway.mercury.client import MercuryClient
+
+        cfg = Config(
+            gateway=GatewayConfig(
+                callsign="K7NGS-5",
+                cms_password="pw",
+                grid_square="CN86RX",
+                frequency_hz=144_930_000,
+                baud_rate=1200,
+                power_watts=10,
+                antenna_height_ft=20,
+                antenna_gain_db=5,
+                antenna_direction=0,
+            ),
+            direwolf=DirewolfConfig(host="direwolf.localdomain", port=8011, enabled=True),
+            cms=CmsConfig(
+                host="cms.winlink.org",
+                port=8772,
+                api_host="api.winlink.org",
+                api_port=80,
+                api_key="KEY123",
+                cms_callsign="K7NGS",
+                channel_report_enabled=True,
+            ),
+            web=WebConfig(host="127.0.0.1", port=0),
+            mercury=MercuryConfig(
+                enabled=False,
+                host="shack.localdomain",
+                port=8750,
+                callsign="K7NGS-5",
+                frequency_hz=7_106_500,
+            ),
+            ardop=ArdopConfig(
+                enabled=False,
+                host="shack.localdomain",
+                port=8535,
+                callsign="K7NGS-5",
+                grid_square="CN86RX",
+                frequency_hz=7_106_500,
+            ),
+        )
+        mercury = MercuryClient(
+            host="shack.localdomain",
+            port=8750,
+            callsign="K7NGS-5",
+            frequency_hz=7_106_500,
+            grid_square="CN86RX",
+            enabled=False,
+        )
+        mercury.set_listen = AsyncMock(return_value=True)
+        mercury.send_beacon_now = AsyncMock(return_value=(True, "STATION L2 sent"))
+        mercury.disconnect_active = AsyncMock(return_value=True)
+        mercury.abort_active = AsyncMock(return_value=True)
+
+        ardop = ArdopClient(
+            host="shack.localdomain",
+            port=8535,
+            callsign="K7NGS-5",
+            grid_square="CN86RX",
+            frequency_hz=7_106_500,
+            enabled=False,
+        )
+        ardop.set_listen = AsyncMock(return_value=True)
+        ardop.send_id_now = AsyncMock(return_value=(True, "SENDID sent"))
+        ardop.disconnect_active = AsyncMock(return_value=True)
+        ardop.abort_active = AsyncMock(return_value=True)
+
+        reporter = ChannelReporter(cfg, mercury=mercury, ardop=ardop)
+        reporter.report_now = AsyncMock(return_value=True)
+        reporter.delete_channel = AsyncMock(return_value=(True, 200, "{}"))
+
+        stats = [
+            SessionStats(
+                remote_callsign="W1AW",
+                transport="mercury",
+                bandwidth_hz=2300,
+                status="active",
+            ),
+            SessionStats(
+                remote_callsign="K1ABC",
+                transport="ardop",
+                bandwidth_hz=2000,
+                status="closed",
+            ),
+        ]
+        app_obj = WebApp(
+            cfg,
+            stats,
+            channel_reporter=reporter,
+            mercury=mercury,
+            ardop=ardop,
+        )
+        async with TestClient(TestServer(app_obj._app)) as client:
+            # Dashboard renders Mercury, ARDOP, and Channels sections + transport badges
+            idx = await client.get("/")
+            assert idx.status == 200
+            html = await idx.text()
+            assert "mercury-section" in html
+            assert "ardop-section" in html
+            assert "channels-section" in html
+            assert "badge-mercury" in html
+            assert "badge-ardop" in html
+
+            # GET /api/mercury/status & POST /api/mercury/config
+            assert (await client.get("/api/mercury/status")).status == 200
+            m_upd = await client.post(
+                "/api/mercury/config",
+                json={
+                    "enabled": True,
+                    "host": "shack.localdomain",
+                    "port": 8750,
+                    "data_port": None,
+                    "bcast_port": 8752,
+                    "callsign": "K7NGS-5",
+                    "secondary_callsigns": ["K7NGS-10"],
+                    "bandwidth_hz": 500,
+                    "frequency_hz": 7_106_500,
+                    "power_watts": 25,
+                    "service_code": "MERCURY",
+                    "channel_report_enabled": True,
+                    "beacon_enabled": True,
+                    "beacon_mode": "station",
+                    "beacon_interval_secs": 600,
+                    "rig_group": "ft991",
+                    "listen_enabled": True,
+                    "cwid": True,
+                    "busy_detect": False,
+                },
+            )
+            assert m_upd.status == 200
+            m_data = (await m_upd.json())["mercury"]
+            assert m_data["enabled"] is True
+            assert m_data["bandwidth_hz"] == 500
+            assert cfg.mercury.bandwidth_hz == 500
+            assert cfg.mercury.channel_report_enabled is True
+
+            # Mercury actions & validation
+            assert (await client.post("/api/mercury/config", json={"enabled": "yes"})).status == 400
+            assert (await client.post("/api/mercury/config", json={"bandwidth_hz": 999})).status == 400
+            assert (await client.post("/api/mercury/action", json={"action": "bogus"})).status == 400
+            assert (await client.post("/api/mercury/action", json={"action": "reconnect"})).status == 200
+            assert (await client.post("/api/mercury/action", json={"action": "listen_off"})).status == 200
+            assert (await client.post("/api/mercury/action", json={"action": "beacon_now"})).status == 200
+            assert (await client.post("/api/mercury/action", json={"action": "disconnect"})).status == 200
+            assert (await client.post("/api/mercury/action", json={"action": "abort"})).status == 200
+            mercury.send_beacon_now = AsyncMock(return_value=(False, "channel busy"))
+            assert (await client.post("/api/mercury/action", json={"action": "beacon_now"})).status == 409
+
+            # GET /api/ardop/status & POST /api/ardop/config
+            assert (await client.get("/api/ardop/status")).status == 200
+            a_upd = await client.post(
+                "/api/ardop/config",
+                json={
+                    "enabled": True,
+                    "host": "shack.localdomain",
+                    "port": 8535,
+                    "data_port": None,
+                    "callsign": "K7NGS-5",
+                    "aux_callsigns": "K7NGS-10",
+                    "grid_square": "CN86rx",
+                    "arq_bw": "2000MAX",
+                    "arq_timeout_secs": 90,
+                    "cwid": "TRUE",
+                    "busydet": 5,
+                    "drivelevel": 80,
+                    "frequency_hz": 7_106_500,
+                    "power_watts": 25,
+                    "service_code": "PUBLIC",
+                    "channel_report_enabled": True,
+                    "beacon_enabled": True,
+                    "beacon_interval_secs": 600,
+                    "rig_group": "ft991",
+                    "listen_enabled": True,
+                },
+            )
+            assert a_upd.status == 200
+            a_data = (await a_upd.json())["ardop"]
+            assert a_data["enabled"] is True
+            assert a_data["drivelevel"] == 80
+            assert cfg.ardop.drivelevel == 80
+
+            # ARDOP actions & validation
+            assert (await client.post("/api/ardop/config", json={"arq_bw": "BAD"})).status == 400
+            assert (await client.post("/api/ardop/config", json={"port": True})).status == 400
+            assert (await client.post("/api/ardop/action", json={"action": "bogus"})).status == 400
+            assert (await client.post("/api/ardop/action", json={"action": "reconnect"})).status == 200
+            assert (await client.post("/api/ardop/action", json={"action": "listen_off"})).status == 200
+            assert (await client.post("/api/ardop/action", json={"action": "send_id"})).status == 200
+            assert (await client.post("/api/ardop/action", json={"action": "disconnect"})).status == 200
+            assert (await client.post("/api/ardop/action", json={"action": "abort"})).status == 200
+            ardop.send_id_now = AsyncMock(return_value=(False, "not DISC"))
+            assert (await client.post("/api/ardop/action", json={"action": "send_id"})).status == 409
+
+            # Channels endpoints
+            ch_resp = await client.get("/api/channels")
+            assert ch_resp.status == 200
+            channels = (await ch_resp.json())["channels"]
+            assert {c["transport"] for c in channels} == {"ax25", "mercury", "ardop"}
+
+            rep_one = await client.post("/api/channel/report", json={"transport": "mercury"})
+            assert rep_one.status == 200
+            reporter.report_now.assert_awaited_with(transport="mercury")
+            assert (await client.post("/api/channel/report", json={"transport": "bad"})).status == 400
+
+            del_resp = await client.post(
+                "/api/channel/delete",
+                json={"callsign": "K7NGS-5", "frequency_hz": 144_930_000, "mode_code": 1200},
+            )
+            assert del_resp.status == 200
+            reporter.delete_channel.assert_awaited_once_with(
+                callsign="K7NGS-5", frequency_hz=144_930_000, mode_code=1200
+            )
+            assert (await client.post("/api/channel/delete", json={"callsign": ""})).status == 400
+
+            # Prometheus metrics include mercury & ardop gauges and counters
+            metrics_resp = await client.get("/metrics")
+            assert metrics_resp.status == 200
+            metrics_txt = await metrics_resp.text()
+            assert "rmsgateway_mercury_enabled 1" in metrics_txt
+            assert "rmsgateway_mercury_beacons_tx_total" in metrics_txt
+            assert "rmsgateway_ardop_enabled 1" in metrics_txt
+            assert "rmsgateway_ardop_beacons_tx_total" in metrics_txt
+
+    @pytest.mark.asyncio
+    async def test_mercury_ardop_and_delete_return_503_when_unattached(self, web_client):
+        client, _ = web_client
+        assert (await client.get("/api/mercury/status")).status == 200
+        assert (await client.get("/api/ardop/status")).status == 200
+        assert (await client.get("/api/channels")).status == 200
+        assert (await client.post("/api/mercury/config", json={"enabled": True})).status == 503
+        assert (await client.post("/api/mercury/action", json={"action": "reconnect"})).status == 503
+        assert (await client.post("/api/ardop/config", json={"enabled": True})).status == 503
+        assert (await client.post("/api/ardop/action", json={"action": "reconnect"})).status == 503
+        assert (
+            await client.post(
+                "/api/channel/delete",
+                json={"callsign": "K7NGS-5", "frequency_hz": 144930000, "mode_code": 1200},
+            )
+        ).status == 503
