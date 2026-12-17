@@ -292,6 +292,22 @@ class AX25Session:
     def our(self) -> str:
         return _callsign_str(self.our_call, self.our_ssid)
 
+    @property
+    def transport_name(self) -> str:
+        return "ax25"
+
+    @property
+    def coalesce_bytes(self) -> int:
+        return PACLEN
+
+    @property
+    def drain_timeout_secs(self) -> float:
+        return 15.0
+
+    @property
+    def peer_disc_wait_secs(self) -> float:
+        return 3.0
+
     async def accept(self) -> None:
         """Send UA in response to a received SABM. Transitions to CONNECTED.
         

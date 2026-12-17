@@ -488,3 +488,118 @@ class TestControlPanelEndpoints:
                 c_fail = await client.post("/api/channel/report")
                 assert c_fail.status == 500
                 mock_rep_fail.assert_awaited_once()
+
+
+class TestProjectUltraWebEndpoints:
+    @pytest.mark.asyncio
+    async def test_ultra_status_config_and_actions(self):
+        from unittest.mock import AsyncMock
+
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from rmsgateway.config import UltraConfig
+        from rmsgateway.ultra.client import UltraClient
+
+        cfg = _make_config()
+        cfg.ultra = UltraConfig(
+            enabled=False,
+            host="shack.localdomain",
+            port=8950,
+            callsign="K7NGS-5",
+        )
+        ultra = UltraClient(
+            host="shack.localdomain",
+            port=8950,
+            callsign="K7NGS-5",
+            enabled=False,
+        )
+        ultra.set_listen = AsyncMock(return_value=True)
+        ultra.disconnect_active = AsyncMock(return_value=True)
+        ultra.abort_active = AsyncMock(return_value=True)
+
+        stats = [
+            SessionStats(
+                remote_callsign="W1AW",
+                transport="projectultra",
+                bandwidth_hz=2300,
+                snr_db=11.5,
+                bitrate_bps=2400,
+                waveform="OFDM",
+            )
+        ]
+        app_obj = WebApp(cfg, stats, ultra=ultra)
+        async with TestClient(TestServer(app_obj._app)) as client:
+            # Dashboard renders ProjectUltra section and session badge
+            idx = await client.get("/")
+            html = await idx.text()
+            assert 'id="ultra-section"' in html
+            assert 'id="cp-ultra-host"' in html
+            assert "ProjectUltra BW2300" in html
+
+            # /sessions exposes transport metadata
+            sess_resp = await client.get("/sessions")
+            sess_data = await sess_resp.json()
+            assert sess_data[0]["transport"] == "projectultra"
+            assert sess_data[0]["bandwidth_hz"] == 2300
+            assert sess_data[0]["waveform"] == "OFDM"
+
+            # GET /api/ultra/status
+            st_resp = await client.get("/api/ultra/status")
+            assert st_resp.status == 200
+            st = await st_resp.json()
+            assert st["host"] == "shack.localdomain"
+            assert st["port"] == 8950
+            assert st["data_port"] == 8951
+
+            # POST /api/ultra/config updates runtime settings & mirrors cfg.ultra
+            upd = await client.post(
+                "/api/ultra/config",
+                json={
+                    "enabled": True,
+                    "host": "192.168.0.43",
+                    "port": 8950,
+                    "data_port": None,
+                    "callsign": "k7ngs-5",
+                    "secondary_callsigns": ["K7NGS-10"],
+                    "bandwidth_hz": 2750,
+                    "compression": False,
+                    "listen_enabled": True,
+                },
+            )
+            assert upd.status == 200
+            u_out = (await upd.json())["ultra"]
+            assert u_out["enabled"] is True
+            assert u_out["host"] == "192.168.0.43"
+            assert u_out["bandwidth_hz"] == 2750
+            assert u_out["secondary_callsigns"] == ["K7NGS-10"]
+            assert cfg.ultra.host == "192.168.0.43"
+
+            # Validation errors -> 400
+            assert (await client.post("/api/ultra/config", json={"bandwidth_hz": 999})).status == 400
+            assert (await client.post("/api/ultra/config", json={"port": True})).status == 400
+            assert (await client.post("/api/ultra/config", json={"enabled": "yes"})).status == 400
+            assert (await client.post("/api/ultra/action", json={"action": "bogus"})).status == 400
+
+            # Actions dispatch cleanly
+            assert (await client.post("/api/ultra/action", json={"action": "reconnect"})).status == 200
+            assert (await client.post("/api/ultra/action", json={"action": "listen_off"})).status == 200
+            ultra.set_listen.assert_awaited_with(False)
+            assert (await client.post("/api/ultra/action", json={"action": "disconnect"})).status == 200
+            ultra.disconnect_active.assert_awaited_once()
+            assert (await client.post("/api/ultra/action", json={"action": "abort"})).status == 200
+            ultra.abort_active.assert_awaited_once()
+
+            # RuntimeError from set_listen maps to 409 Conflict
+            ultra.set_listen = AsyncMock(side_effect=RuntimeError("session active"))
+            assert (await client.post("/api/ultra/action", json={"action": "listen_on"})).status == 409
+
+    @pytest.mark.asyncio
+    async def test_ultra_endpoints_return_503_when_unattached(self, web_client):
+        client, _ = web_client
+        # Status still succeeds with disabled defaults
+        st = await client.get("/api/ultra/status")
+        assert st.status == 200
+        assert (await st.json())["enabled"] is False
+        # Mutating endpoints return 503
+        assert (await client.post("/api/ultra/config", json={"enabled": True})).status == 503
+        assert (await client.post("/api/ultra/action", json={"action": "reconnect"})).status == 503

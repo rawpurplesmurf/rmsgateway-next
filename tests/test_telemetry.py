@@ -392,3 +392,47 @@ class TestOtelMiddlewareAndMetrics:
         assert "rmsgateway_beacons_tx_total 3" in prom_text
         assert "rmsgateway_channel_reports_total 2" in prom_text
         assert "rmsgateway_channel_report_failures_total 1" in prom_text
+        assert "rmsgateway_ultra_enabled 0" in prom_text
+        assert "rmsgateway_ultra_sessions_total 0" in prom_text
+
+    def test_metrics_snapshot_includes_projectultra(self) -> None:
+        from rmsgateway.ultra.client import UltraClient
+        from rmsgateway.web.app import WebApp
+
+        cfg = MagicMock()
+        cfg.gateway.callsign = "K7NGS-5"
+        cfg.gateway.frequency_hz = 144_930_000
+        cfg.gateway.grid_square = "CN86RX"
+        cfg.gateway.power_watts = 10
+        cfg.gateway.baud_rate = 1200
+
+        ultra = UltraClient(host="shack.localdomain", port=8950, callsign="K7NGS-5", enabled=True)
+        ultra._connected.set()
+        ultra.telemetry.listen = True
+        ultra.telemetry.ptt = True
+        ultra.telemetry.snr_valid = True
+        ultra.telemetry.snr_db = 14.5
+        ultra.telemetry.phy_bps = 3100
+        ultra.telemetry.tx_backlog_bytes = 256
+        ultra.sessions_total = 3
+        ultra.bytes_rx_total = 1024
+        ultra.bytes_tx_total = 2048
+
+        app_obj = WebApp(cfg, [], ultra=ultra)
+        snap = app_obj._metrics_snapshot()
+        assert snap["ultra_enabled"] == 1
+        assert snap["ultra_connected"] == 1
+        assert snap["ultra_listening"] == 1
+        assert snap["ultra_ptt"] == 1
+        assert snap["ultra_snr_db"] == pytest.approx(14.5)
+        assert snap["ultra_bitrate_bps"] == 3100
+        assert snap["ultra_tx_backlog_bytes"] == 256
+        assert snap["ultra_sessions_total"] == 3
+        assert snap["ultra_bytes_rx_total"] == 1024
+        assert snap["ultra_bytes_tx_total"] == 2048
+
+        prom = telemetry.format_prometheus_metrics(snap)
+        assert "rmsgateway_ultra_connected 1" in prom
+        assert "rmsgateway_ultra_snr_db 14.5" in prom
+        assert "rmsgateway_ultra_bitrate_bps 3100" in prom
+        assert "rmsgateway_ultra_bytes_tx_total 2048" in prom

@@ -10,12 +10,26 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 
 from dotenv import load_dotenv
+
+from rmsgateway.ultra import (
+    DEFAULT_ULTRA_PORT,
+    VALID_BANDWIDTHS,
+    parse_secondary_callsigns,
+)
 
 # Load .env from the project root (two levels up from this file)
 _ENV_PATH = Path(__file__).parent.parent.parent / ".env"
 load_dotenv(_ENV_PATH)
+
+
+def _opt_bool(key: str, default: bool) -> bool:
+    raw = os.environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _req(key: str) -> str:
@@ -69,12 +83,61 @@ class DirewolfConfig:
 
     host: str
     port: int
+    enabled: bool = True
 
     @classmethod
     def from_env(cls) -> DirewolfConfig:
         return cls(
             host=_opt("DIREWOLF_HOST", "direwolf.localdomain"),
             port=int(_opt("DIREWOLF_PORT", "8011")),
+            enabled=_opt_bool("KISS_ENABLED", True),
+        )
+
+
+@dataclass
+class UltraConfig:
+    """ProjectUltra (ultra_tnc) dual-socket TCP connection settings."""
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = DEFAULT_ULTRA_PORT
+    data_port: int | None = None
+    callsign: str = "N0CALL"
+    secondary_callsigns: tuple[str, ...] = ()
+    bandwidth_hz: int = 2300
+    compression: bool = False
+    listen_enabled: bool = True
+    telemetry_poll_secs: float = 5.0
+
+    @property
+    def effective_data_port(self) -> int:
+        return self.data_port if self.data_port is not None else self.port + 1
+
+    @classmethod
+    def from_env(cls) -> UltraConfig:
+        raw_port = int(_opt("ULTRA_PORT", str(DEFAULT_ULTRA_PORT)))
+        raw_data_port = os.environ.get("ULTRA_DATA_PORT", "").strip()
+        data_port = int(raw_data_port) if raw_data_port else None
+        raw_bw = int(_opt("ULTRA_BANDWIDTH_HZ", "2300"))
+        if raw_bw not in VALID_BANDWIDTHS:
+            raise ValueError(
+                f"ULTRA_BANDWIDTH_HZ must be one of {sorted(VALID_BANDWIDTHS)}, got {raw_bw}"
+            )
+        default_call = _opt("GATEWAY_CALLSIGN", "N0CALL").strip().upper()
+        callsign = _opt("ULTRA_CALLSIGN", default_call).strip().upper() or default_call
+        raw_sec = _opt("ULTRA_SECONDARY_CALLSIGNS", "")
+        secondaries = parse_secondary_callsigns(raw_sec) if raw_sec.strip() else ()
+        return cls(
+            enabled=_opt_bool("ULTRA_ENABLED", False),
+            host=_opt("ULTRA_HOST", "127.0.0.1").strip() or "127.0.0.1",
+            port=raw_port,
+            data_port=data_port,
+            callsign=callsign,
+            secondary_callsigns=secondaries,
+            bandwidth_hz=raw_bw,
+            compression=_opt_bool("ULTRA_COMPRESSION", False),
+            listen_enabled=_opt_bool("ULTRA_LISTEN", True),
+            telemetry_poll_secs=max(1.0, float(_opt("ULTRA_TELEMETRY_POLL_SECS", "5.0"))),
         )
 
 
@@ -92,20 +155,24 @@ class CmsConfig:
     # CMS account callsign — may differ from the RF gateway callsign (no SSID)
     # e.g. gateway RF call is K7NGS-5, but CMS account login is K7NGS
     cms_callsign: str
+    channel_report_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> CmsConfig:
+        report_enabled = _opt_bool("CHANNEL_REPORT_ENABLED", True)
+        api_key = _req("CMS_API_KEY") if report_enabled else _opt("CMS_API_KEY", "")
         return cls(
             host=_opt("CMS_HOST", "cms.winlink.org"),
             port=int(_opt("CMS_PORT", "8772")),
             api_host=_opt("CMS_API_HOST", "api.winlink.org"),
             api_port=int(_opt("CMS_API_PORT", "80")),
-            api_key=_req("CMS_API_KEY"),
+            api_key=api_key,
             # Default: strip SSID from gateway callsign (K7NGS-5 → K7NGS)
             cms_callsign=_opt(
                 "CMS_CALLSIGN",
                 _opt("GATEWAY_CALLSIGN", "N0CALL").upper().split("-")[0],
             ).upper(),
+            channel_report_enabled=report_enabled,
         )
 
 
@@ -132,6 +199,11 @@ class Config:
     direwolf: DirewolfConfig
     cms: CmsConfig
     web: WebConfig
+    ultra: UltraConfig = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.ultra is None:
+            object.__setattr__(self, "ultra", UltraConfig(callsign=self.gateway.callsign))
 
     @classmethod
     def from_env(cls) -> Config:
@@ -140,4 +212,21 @@ class Config:
             direwolf=DirewolfConfig.from_env(),
             cms=CmsConfig.from_env(),
             web=WebConfig.from_env(),
+            ultra=UltraConfig.from_env(),
         )
+
+
+def is_ultra_config(obj: object) -> TypeGuard[UltraConfig]:
+    """Return True if *obj* is an UltraConfig from this module.
+
+    Checks module + class name in addition to ``isinstance`` so tests that call
+    ``importlib.reload(rmsgateway.config)`` still recognize reloaded UltraConfig
+    instances while excluding MagicMocks or unrelated classes.
+    """
+    return obj is not None and (
+        isinstance(obj, UltraConfig)
+        or (
+            type(obj).__name__ == "UltraConfig"
+            and getattr(type(obj), "__module__", "") == __name__
+        )
+    )

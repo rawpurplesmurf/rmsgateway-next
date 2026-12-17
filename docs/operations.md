@@ -47,7 +47,18 @@ kubectl -n hamradio rollout status deployment/rmsgateway-next
 `k8s/deployment.yaml` also deploys `NetworkPolicy/rmsgateway-next-network-policy`, restricting:
 
 - **Ingress (TCP `8080`)**: only the MicroK8s nginx ingress controller (`ingress` namespace, `name=nginx-ingress-microk8s`) and the cluster OpenTelemetry collector (`house` namespace, `app=otel-collector`).
-- **Egress**: cluster DNS (`53/UDP+TCP`), Direwolf KISS on the shack LAN (`192.168.0.0/23`, `8011/TCP`), OTel (`4317/TCP`) & Pyroscope (`4040/TCP`), and public-internet Winlink CMS/API endpoints (`8772`, `80`, `443`, `8778/TCP`, excluding RFC1918 subnets).
+- **Egress**: cluster DNS (`53/UDP+TCP`), Direwolf KISS (`8011/TCP`) and ProjectUltra `ultra_tnc` (`8300–8301/TCP`, `8910–8961/TCP`, including FT-991 `8950/8951`) on the shack LAN (`192.168.0.0/23`), OTel (`4317/TCP`) & Pyroscope (`4040/TCP`), and public-internet Winlink CMS/API endpoints (`8772`, `80`, `443`, `8778/TCP`, excluding RFC1918 subnets).
+
+### ProjectUltra (`ultra_tnc`) Network Modem & Grid Buster Coexistence
+
+`ultra_tnc` accepts only **one active TCP client** per command/data port pair (`TNCServer::onCmdListenerReady` evicts any previous client). Before pointing `rmsgateway-next` at a Grid Buster-managed `ultra_tnc` instance (such as `ultra-tnc-ft991` on `shack.localdomain:8950/8951`):
+
+1. Ensure `ultra_tnc` is bound to `0.0.0.0` (not `127.0.0.1`) so pods on the Kubernetes cluster can reach both `ULTRA_PORT` and `ULTRA_DATA_PORT`.
+2. In Grid Buster's ProjectUltra panel (or via API), click **Yield to RMS Gateway** (`POST https://grid-buster.microk8s.internal/api/ultra/2237/external-yield` with `{"yielded": true, "owner": "RMS Gateway"}`). Grid Buster closes its TCP sockets while leaving `ultra-tnc-ft991` online.
+3. Enable `ULTRA_ENABLED=true` in `rmsgateway-next` (via `k8s/deployment.yaml` `ConfigMap` or the Web UI Control Panel). Verify `GET /api/ultra/status` reports `connected: true`, `cmd_connected: true`, `data_connected: true`, and `telemetry.listen: true`.
+4. To return the radio to Grid Buster interactive chat/file transfer, disable ProjectUltra in `rmsgateway-next` (or set `ULTRA_ENABLED=false`) and click **Reclaim TNC** in Grid Buster.
+
+For a complete standalone and dual-transport setup walkthrough, radio conditioning checklist, REST API examples, and troubleshooting guide, see [`docs/projectultra_guide.md`](projectultra_guide.md).
 
 ### Container Build (`build_agent/build_containers.sh`)
 
@@ -69,14 +80,13 @@ To test container builds locally without pushing:
 
 When the gateway starts, it:
 
-1. Loads and validates all configuration from `.env`
-2. Connects to Direwolf KISS at `DIREWOLF_HOST:DIREWOLF_PORT`
-3. Immediately transmits a **FCC Part 97 station ID** UI beacon
-4. Posts a **channel registration heartbeat** to `api.winlink.org`
-5. Starts the **web dashboard** on `WEB_HOST:WEB_PORT`
-6. Begins listening for incoming AX.25 SABM frames
+1. Loads and validates all configuration from `.env` / environment variables
+2. If `KISS_ENABLED=true`: connects to Direwolf KISS at `DIREWOLF_HOST:DIREWOLF_PORT`, then transmits a startup **FCC Part 97 station ID** UI beacon and starts the **channel registration heartbeat** to `api.winlink.org` (if `CHANNEL_REPORT_ENABLED=true`)
+3. If `ULTRA_ENABLED=true`: connects to ProjectUltra `ultra_tnc` (`ULTRA_HOST:ULTRA_PORT` command port first, then `ULTRA_DATA_PORT`), executes `VERSION`, `MYCALL`, `BW<hz>`, `COMPRESSION`, and `LISTEN ON`, and begins polling `TELEMETRY` (falling back to `STATS` on upstream builds)
+4. Starts the **web dashboard** on `WEB_HOST:WEB_PORT`
+5. Listens for incoming AX.25 `SABM` frames and/or ProjectUltra `CONNECTED` sessions
 
-If the KISS connection fails, the gateway retries with exponential back-off (1s → 2s → 4s → … → 30s max).
+If either TCP modem connection fails, the gateway retries with exponential back-off (1s → 2s → 4s → … → 30s max).
 
 ---
 
@@ -88,7 +98,7 @@ Send SIGINT (`Ctrl+C`) or SIGTERM:
 kill -TERM $(pgrep -f rmsgateway)
 ```
 
-The gateway sends DISC to all active AX.25 sessions and waits for them to acknowledge before exiting.
+The gateway drains pending outbound buffers and cleanly disconnects all active AX.25 (`DISC`) and ProjectUltra (`DISCONNECT` / `ABORT`) sessions before exiting.
 
 ---
 
@@ -103,7 +113,10 @@ Access at `http://<host>:8080` (default).
 | `/sessions` | JSON | Last 50 sessions with byte counts and durations |
 | `/events` | SSE | Server-Sent Events — active session count, updated every 5 s |
 | `/frames` | JSON | Last N raw AX.25 frames received from Direwolf (default 50, max 200) |
-| `/gateway-events` | JSON | Last N beacon transmissions and channel registrations (default 50, max 100) |
+| `/gateway-events` | JSON | Last N beacon, channel registration, and ProjectUltra events (default 50, max 100) |
+| `/api/ultra/status` | JSON | Live ProjectUltra TNC connection, telemetry (`SNR`, `PHY bps`, `PTT`, `BUSY`, `TX backlog`), and counters |
+| `/api/ultra/config` | JSON (`POST`) | Update runtime ProjectUltra host/ports/callsign/bandwidth/enablement |
+| `/api/ultra/action` | JSON (`POST`) | Trigger `reconnect`, `listen_on`, `listen_off`, `disconnect`, or `abort` |
 | `/metrics` | Prometheus | Plain-text metrics for scraping |
 
 ### Available Prometheus & OpenTelemetry Metrics
@@ -122,6 +135,16 @@ Access at `http://<host>:8080` (default).
 | `rmsgateway_beacons_tx_total` | Counter | Total FCC station ID UI frames transmitted |
 | `rmsgateway_channel_reports_total` | Counter | Total successful Winlink CMS channel registration heartbeats |
 | `rmsgateway_channel_report_failures_total` | Counter | Total failed Winlink CMS channel registration attempts |
+| `rmsgateway_ultra_enabled` | Gauge | `1` when ProjectUltra transport is enabled |
+| `rmsgateway_ultra_connected` | Gauge | `1` when both ProjectUltra cmd & data TCP sockets are connected |
+| `rmsgateway_ultra_listening` | Gauge | `1` when ProjectUltra TNC is in `LISTEN ON` state |
+| `rmsgateway_ultra_ptt` | Gauge | `1` when ProjectUltra TNC reports active PTT TX |
+| `rmsgateway_ultra_snr_db` | Gauge | Latest ProjectUltra channel/link SNR in dB |
+| `rmsgateway_ultra_bitrate_bps` | Gauge | Latest ProjectUltra PHY bitrate in bps |
+| `rmsgateway_ultra_tx_backlog_bytes` | Gauge | Unacknowledged ProjectUltra TX buffer backlog in bytes |
+| `rmsgateway_ultra_sessions_total` | Counter | Total inbound ProjectUltra sessions accepted |
+| `rmsgateway_ultra_bytes_rx_total` | Counter | Total raw data bytes received from ProjectUltra |
+| `rmsgateway_ultra_bytes_tx_total` | Counter | Total raw data bytes transmitted to ProjectUltra |
 
 ---
 
@@ -160,6 +183,7 @@ The dashboard shows a **Gateway Events** panel that polls `/gateway-events` ever
 |---|---|
 | 📡 `beacon` | Each FCC station ID UI frame transmitted (startup, periodic every 9 min, session-end) |
 | 🌐 `chan_reg` | Each Winlink channel registration attempt (success or failure) |
+| ⚡ `ultra` | ProjectUltra TNC connect/disconnect, inbound calls, listen toggles, RX audio stalls, and eviction warnings |
 
 Each event carries a colour-coded status badge:
 
@@ -277,7 +301,14 @@ sudo journalctl -u rmsgateway -f
 
 - The KISS connection must be established first — ID is deferred until Direwolf is reachable
 - Check the log for `[StationID] Transmitted ID for K7NGS-5`
-- ID transmits every 9 minutes automatically and at the end of every session
+- ID transmits every 9 minutes automatically and at the end of every AX.25 session (ProjectUltra sessions use `ultra_tnc`'s built-in over-the-air frame callsigns and do not fire the VHF AX.25 beacon)
+
+### ProjectUltra (`ultra_tnc`) disconnects repeatedly or fails to connect
+
+- **Eviction loop warning (`Rapid disconnect`)**: Another TCP client (Grid Buster, Pat, or a second gateway replica) is connected to the same `ultra_tnc` command port. Yield the port in Grid Buster first (`POST /api/ultra/<port>/external-yield`) and check `ss -tnap | grep :8950` on the radio host.
+- **Connection refused**: Ensure `ultra_tnc` is started with `--bind 0.0.0.0` (not `127.0.0.1`) for remote LAN / Kubernetes access, and verify both `ULTRA_PORT` and `ULTRA_DATA_PORT` are reachable (`nc -zv <host> <port>`).
+- **Kubernetes egress blocked**: Confirm `NetworkPolicy/rmsgateway-next-network-policy` in `k8s/deployment.yaml` permits TCP egress to your `ultra_tnc` subnet and port range.
+- See [`docs/projectultra_guide.md`](projectultra_guide.md) for the full troubleshooting matrix.
 
 ---
 

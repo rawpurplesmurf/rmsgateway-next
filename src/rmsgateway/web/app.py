@@ -9,6 +9,9 @@ Routes:
   GET  /gateway-events     — JSON list of recent beacon & channel registration events
   GET  /api/settings       — JSON current runtime gateway & beacon settings
   POST /api/settings       — Update runtime gateway, beacon, and channel settings
+  GET  /api/ultra/status   — JSON ProjectUltra (ultra_tnc) connection & RF telemetry
+  POST /api/ultra/config   — Update runtime ProjectUltra endpoint, callsign & mode settings
+  POST /api/ultra/action   — Trigger ProjectUltra action (reconnect, listen_on/off, disconnect, abort)
   POST /api/beacon/send    — Immediately transmit an AX.25 UI station ID frame
   POST /api/channel/report — Immediately trigger Winlink CMS channel registration
   GET  /events             — Server-Sent Events stream for live updates
@@ -29,7 +32,7 @@ from aiohttp import web
 
 from rmsgateway import __version__
 from rmsgateway.cms.channel import HEARTBEAT_INTERVAL, ChannelReporter
-from rmsgateway.config import Config
+from rmsgateway.config import Config, is_ultra_config
 from rmsgateway.event_log import EventLog
 from rmsgateway.frame_log import FrameLog
 from rmsgateway.kiss.client import KissClient
@@ -40,6 +43,8 @@ from rmsgateway.telemetry import (
     format_prometheus_metrics,
     register_gateway_metrics,
 )
+from rmsgateway.ultra import DEFAULT_ULTRA_PORT, UltraTelemetry
+from rmsgateway.ultra.client import UltraClient
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +64,7 @@ class WebApp:
         station_id: StationID | None = None,
         channel_reporter: ChannelReporter | None = None,
         kiss: KissClient | None = None,
+        ultra: UltraClient | None = None,
     ) -> None:
         self.cfg = config
         self.stats = stats
@@ -67,6 +73,7 @@ class WebApp:
         self.station_id = station_id
         self.channel_reporter = channel_reporter
         self.kiss = kiss
+        self.ultra = ultra
         self._app = web.Application(middlewares=[create_otel_middleware()])
         self._app.router.add_get("/", self._index)
         self._app.router.add_get("/health", self._healthz)
@@ -76,6 +83,9 @@ class WebApp:
         self._app.router.add_get("/gateway-events", self._gateway_events_json)
         self._app.router.add_get("/api/settings", self._get_settings)
         self._app.router.add_post("/api/settings", self._update_settings)
+        self._app.router.add_get("/api/ultra/status", self._get_ultra_status)
+        self._app.router.add_post("/api/ultra/config", self._update_ultra_config)
+        self._app.router.add_post("/api/ultra/action", self._ultra_action)
         self._app.router.add_post("/api/beacon/send", self._send_beacon_now)
         self._app.router.add_post("/api/channel/report", self._report_channel_now)
         self._app.router.add_get("/events", self._sse_events)
@@ -144,6 +154,8 @@ class WebApp:
             if self.channel_reporter is not None
             else HEARTBEAT_INTERVAL
         )
+        raw_kiss_enabled = getattr(getattr(self.cfg, "direwolf", None), "enabled", True)
+        kiss_enabled = raw_kiss_enabled if isinstance(raw_kiss_enabled, bool) else True
         return {
             "beacon_enabled": beacon_enabled,
             "beacon_interval_secs": beacon_interval_secs,
@@ -155,7 +167,234 @@ class WebApp:
             "grid_square": self.cfg.gateway.grid_square,
             "power_watts": self.cfg.gateway.power_watts,
             "baud_rate": self.cfg.gateway.baud_rate,
+            "kiss_enabled": kiss_enabled,
+            "ultra": self._ultra_status_dict(),
         }
+
+    def _ultra_status_dict(self) -> dict[str, Any]:
+        """Build a JSON-serializable ProjectUltra status snapshot (even if not attached)."""
+        if self.ultra is not None:
+            return self.ultra.get_status()
+        ultra_cfg = getattr(self.cfg, "ultra", None)
+        if is_ultra_config(ultra_cfg):
+            telem = UltraTelemetry(bw_hz=ultra_cfg.bandwidth_hz, local_call=ultra_cfg.callsign)
+            return {
+                "enabled": ultra_cfg.enabled,
+                "connected": False,
+                "cmd_connected": False,
+                "data_connected": False,
+                "host": ultra_cfg.host,
+                "port": ultra_cfg.port,
+                "data_port": ultra_cfg.effective_data_port,
+                "explicit_data_port": ultra_cfg.data_port,
+                "callsign": ultra_cfg.callsign,
+                "secondary_callsigns": list(ultra_cfg.secondary_callsigns),
+                "bandwidth_hz": ultra_cfg.bandwidth_hz,
+                "compression": ultra_cfg.compression,
+                "listen_enabled": ultra_cfg.listen_enabled,
+                "tnc_version": "",
+                "supports_telemetry": None,
+                "last_error": None,
+                "active_remote": None,
+                "telemetry": telem.to_dict(),
+                "counters": {"sessions_total": 0, "bytes_rx_total": 0, "bytes_tx_total": 0},
+            }
+        default_call = str(self.cfg.gateway.callsign).upper()
+        telem = UltraTelemetry(local_call=default_call)
+        return {
+            "enabled": False,
+            "connected": False,
+            "cmd_connected": False,
+            "data_connected": False,
+            "host": "127.0.0.1",
+            "port": DEFAULT_ULTRA_PORT,
+            "data_port": DEFAULT_ULTRA_PORT + 1,
+            "explicit_data_port": None,
+            "callsign": default_call,
+            "secondary_callsigns": [],
+            "bandwidth_hz": 2300,
+            "compression": False,
+            "listen_enabled": True,
+            "tnc_version": "",
+            "supports_telemetry": None,
+            "last_error": None,
+            "active_remote": None,
+            "telemetry": telem.to_dict(),
+            "counters": {"sessions_total": 0, "bytes_rx_total": 0, "bytes_tx_total": 0},
+        }
+
+    async def _get_ultra_status(self, request: web.Request) -> web.Response:
+        """Return live ProjectUltra TNC connection, telemetry, and configuration state."""
+        return web.json_response(self._ultra_status_dict())
+
+    async def _update_ultra_config(self, request: web.Request) -> web.Response:
+        """Validate and apply runtime ProjectUltra network modem configuration."""
+        if self.ultra is None:
+            return web.json_response(
+                {"status": "error", "error": "ProjectUltra client not attached"},
+                status=503,
+            )
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON payload"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"error": "JSON body must be an object"}, status=400
+            )
+
+        enabled: bool | None = None
+        if "enabled" in payload:
+            if not isinstance(payload["enabled"], bool):
+                return web.json_response({"error": "enabled must be a boolean"}, status=400)
+            enabled = payload["enabled"]
+
+        host: str | None = None
+        if "host" in payload:
+            if not isinstance(payload["host"], str):
+                return web.json_response({"error": "host must be a string"}, status=400)
+            host = payload["host"]
+
+        port: int | None = None
+        if "port" in payload:
+            val_port = payload["port"]
+            if isinstance(val_port, bool) or not isinstance(val_port, int):
+                return web.json_response({"error": "port must be an integer"}, status=400)
+            port = val_port
+
+        data_port: int | None = None
+        clear_explicit_data_port = False
+        if "data_port" in payload:
+            val_dp = payload["data_port"]
+            if val_dp is None or val_dp == "":
+                clear_explicit_data_port = True
+            elif isinstance(val_dp, bool) or not isinstance(val_dp, int):
+                return web.json_response(
+                    {"error": "data_port must be an integer or null"}, status=400
+                )
+            else:
+                data_port = val_dp
+
+        callsign: str | None = None
+        if "callsign" in payload:
+            if not isinstance(payload["callsign"], str):
+                return web.json_response({"error": "callsign must be a string"}, status=400)
+            callsign = payload["callsign"]
+
+        secondary_callsigns: list[str] | str | None = None
+        if "secondary_callsigns" in payload:
+            raw_sec = payload["secondary_callsigns"]
+            if isinstance(raw_sec, str) or (
+                isinstance(raw_sec, list) and all(isinstance(x, str) for x in raw_sec)
+            ):
+                secondary_callsigns = raw_sec
+            else:
+                return web.json_response(
+                    {"error": "secondary_callsigns must be a list of strings or a string"},
+                    status=400,
+                )
+
+        bandwidth_hz: int | None = None
+        if "bandwidth_hz" in payload:
+            val_bw = payload["bandwidth_hz"]
+            if isinstance(val_bw, bool) or not isinstance(val_bw, int):
+                return web.json_response(
+                    {"error": "bandwidth_hz must be an integer (500, 2300, or 2750)"},
+                    status=400,
+                )
+            bandwidth_hz = val_bw
+
+        compression: bool | None = None
+        if "compression" in payload:
+            if not isinstance(payload["compression"], bool):
+                return web.json_response({"error": "compression must be a boolean"}, status=400)
+            compression = payload["compression"]
+
+        listen_enabled: bool | None = None
+        if "listen_enabled" in payload:
+            if not isinstance(payload["listen_enabled"], bool):
+                return web.json_response(
+                    {"error": "listen_enabled must be a boolean"}, status=400
+                )
+            listen_enabled = payload["listen_enabled"]
+
+        try:
+            updated = await self.ultra.reconfigure(
+                enabled=enabled,
+                host=host,
+                port=port,
+                data_port=data_port,
+                clear_explicit_data_port=clear_explicit_data_port,
+                callsign=callsign,
+                secondary_callsigns=secondary_callsigns,
+                bandwidth_hz=bandwidth_hz,
+                compression=compression,
+                listen_enabled=listen_enabled,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        ultra_cfg = getattr(self.cfg, "ultra", None)
+        if is_ultra_config(ultra_cfg):
+            ultra_cfg.enabled = self.ultra.enabled
+            ultra_cfg.host = self.ultra.host
+            ultra_cfg.port = self.ultra.port
+            ultra_cfg.data_port = updated["explicit_data_port"]
+            ultra_cfg.callsign = self.ultra.callsign
+            ultra_cfg.secondary_callsigns = self.ultra.secondary_callsigns
+            ultra_cfg.bandwidth_hz = self.ultra.bandwidth_hz
+            ultra_cfg.compression = self.ultra.compression
+            ultra_cfg.listen_enabled = self.ultra.listen_enabled
+
+        return web.json_response({"status": "ok", "ultra": updated})
+
+    async def _ultra_action(self, request: web.Request) -> web.Response:
+        """Execute an operator control action against the ProjectUltra TNC link."""
+        if self.ultra is None:
+            return web.json_response(
+                {"status": "error", "error": "ProjectUltra client not attached"},
+                status=503,
+            )
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON payload"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "JSON body must be an object"}, status=400)
+
+        action = payload.get("action")
+        if action not in {"reconnect", "listen_on", "listen_off", "disconnect", "abort"}:
+            return web.json_response(
+                {
+                    "error": (
+                        "action must be one of reconnect, listen_on, listen_off, "
+                        "disconnect, abort"
+                    )
+                },
+                status=400,
+            )
+
+        try:
+            if action == "reconnect":
+                self.ultra.request_reconnect()
+            elif action == "listen_on":
+                await self.ultra.set_listen(True)
+            elif action == "listen_off":
+                await self.ultra.set_listen(False)
+            elif action == "disconnect":
+                await self.ultra.disconnect_active()
+            elif action == "abort":
+                await self.ultra.abort_active()
+        except RuntimeError as exc:
+            return web.json_response({"status": "error", "error": str(exc)}, status=409)
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            return web.json_response({"status": "error", "error": str(exc)}, status=502)
+
+        return web.json_response(
+            {"status": "ok", "action": action, "ultra": self.ultra.get_status()}
+        )
 
     async def _get_settings(self, request: web.Request) -> web.Response:
         """Return current runtime settings as JSON."""
@@ -386,6 +625,7 @@ class WebApp:
             channel_report_enabled=settings["channel_report_enabled"],
             channel_report_interval_secs=settings["channel_report_interval_secs"],
             power_watts=settings["power_watts"],
+            ultra_status=settings["ultra"],
         )
         return web.Response(content_type="text/html", text=html)
 
@@ -393,6 +633,11 @@ class WebApp:
         data = [
             {
                 "callsign": s.remote_callsign,
+                "transport": s.transport,
+                "bandwidth_hz": s.bandwidth_hz,
+                "snr_db": s.snr_db,
+                "bitrate_bps": s.bitrate_bps,
+                "waveform": s.waveform,
                 "status": s.status,
                 "started_at": s.started_at,
                 "ended_at": s.ended_at,
@@ -437,11 +682,19 @@ class WebApp:
             while True:
                 active_count = sum(1 for s in self.stats if s.status == "active")
                 settings = self._settings_dict()
+                ultra_st = settings["ultra"]
                 payload = json.dumps(
                     {
                         "active_sessions": active_count,
                         "beacon_enabled": settings["beacon_enabled"],
                         "beacon_interval_secs": settings["beacon_interval_secs"],
+                        "kiss_connected": (
+                            bool(self.kiss.is_connected) if self.kiss is not None else False
+                        ),
+                        "ultra_enabled": bool(ultra_st["enabled"]),
+                        "ultra_connected": bool(ultra_st["connected"]),
+                        "ultra_state": ultra_st["telemetry"]["state"],
+                        "ultra_ptt": bool(ultra_st["telemetry"]["ptt"]),
                     }
                 )
                 await response.write(f"data: {payload}\n\n".encode())
@@ -452,7 +705,7 @@ class WebApp:
             self._sse_queues.remove(q)
         return response
 
-    def _metrics_snapshot(self) -> dict[str, int]:
+    def _metrics_snapshot(self) -> dict[str, int | float]:
         """Return an immutable, stateless point-in-time gateway metric snapshot."""
         stats_snapshot = tuple(self.stats)
         active_sessions = 0
@@ -482,6 +735,36 @@ class WebApp:
             channel_reports_total = ch_counters["reports_total"]
             channel_report_failures_total = ch_counters["report_failures_total"]
 
+        ultra_enabled = 0
+        ultra_connected = 0
+        ultra_listening = 0
+        ultra_ptt = 0
+        ultra_snr_db = 0.0
+        ultra_bitrate_bps = 0
+        ultra_tx_backlog_bytes = 0
+        ultra_sessions_total = 0
+        ultra_bytes_rx_total = 0
+        ultra_bytes_tx_total = 0
+        if self.ultra is not None:
+            ultra_counters = self.ultra.get_counters()
+            ultra_enabled = int(bool(self.ultra.enabled))
+            ultra_connected = int(bool(self.ultra.is_connected))
+            ultra_listening = int(
+                bool(self.ultra.is_connected and self.ultra.telemetry.listen)
+            )
+            ultra_ptt = int(bool(self.ultra.telemetry.ptt))
+            ultra_snr_db = (
+                float(self.ultra.telemetry.snr_db)
+                if self.ultra.telemetry.snr_valid
+                and self.ultra.telemetry.snr_db is not None
+                else 0.0
+            )
+            ultra_bitrate_bps = int(self.ultra.telemetry.phy_bps)
+            ultra_tx_backlog_bytes = int(self.ultra.telemetry.tx_backlog_bytes)
+            ultra_sessions_total = ultra_counters["sessions_total"]
+            ultra_bytes_rx_total = ultra_counters["bytes_rx_total"]
+            ultra_bytes_tx_total = ultra_counters["bytes_tx_total"]
+
         return {
             "up": 1,
             "uptime_seconds": int(time.monotonic() - _START_TIME),
@@ -495,6 +778,16 @@ class WebApp:
             "beacons_tx_total": beacons_tx_total,
             "channel_reports_total": channel_reports_total,
             "channel_report_failures_total": channel_report_failures_total,
+            "ultra_enabled": ultra_enabled,
+            "ultra_connected": ultra_connected,
+            "ultra_listening": ultra_listening,
+            "ultra_ptt": ultra_ptt,
+            "ultra_snr_db": ultra_snr_db,
+            "ultra_bitrate_bps": ultra_bitrate_bps,
+            "ultra_tx_backlog_bytes": ultra_tx_backlog_bytes,
+            "ultra_sessions_total": ultra_sessions_total,
+            "ultra_bytes_rx_total": ultra_bytes_rx_total,
+            "ultra_bytes_tx_total": ultra_bytes_tx_total,
         }
 
     async def _metrics(self, request: web.Request) -> web.Response:
@@ -515,6 +808,13 @@ def _fmt_bytes(n: int) -> str:
     return f"{n/1024**2:.1f} MB"
 
 
+def _transport_badge(s: SessionStats) -> str:
+    if s.transport == "projectultra":
+        bw_suffix = f" BW{s.bandwidth_hz}" if s.bandwidth_hz else ""
+        return f'<span class="badge badge-ultra">ProjectUltra{bw_suffix}</span>'
+    return '<span class="badge badge-ax25">AX.25</span>'
+
+
 def _session_row(s: SessionStats, active: bool = False) -> str:
     badge = (
         '<span class="badge badge-active">ACTIVE</span>' if active
@@ -523,9 +823,11 @@ def _session_row(s: SessionStats, active: bool = False) -> str:
     dur = f"{s.duration_secs:.0f}s"
     rf_b = _fmt_bytes(s.bytes_rf_to_cms)
     cms_b = _fmt_bytes(s.bytes_cms_to_rf)
+    call_escaped = html_lib.escape(s.remote_callsign)
     return (
         f"<tr>"
-        f"<td class='call'>{s.remote_callsign}</td>"
+        f"<td class='call'>{call_escaped}</td>"
+        f"<td>{_transport_badge(s)}</td>"
         f"<td>{badge}</td>"
         f"<td>{dur}</td>"
         f"<td>{rf_b} ↑</td>"
@@ -552,6 +854,7 @@ def _render_dashboard(
     channel_report_enabled: bool = True,
     channel_report_interval_secs: int = HEARTBEAT_INTERVAL,
     power_watts: int = 10,
+    ultra_status: dict[str, Any] | None = None,
 ) -> str:
     freq_mhz = frequency_hz / 1_000_000
     active_rows = "".join(_session_row(s, active=True) for s in active_sessions)
@@ -559,11 +862,11 @@ def _render_dashboard(
     active_count = len(active_sessions)
 
     no_active = (
-        "<tr><td colspan='5' class='empty'>No active sessions</td></tr>"
+        "<tr><td colspan='6' class='empty'>No active sessions</td></tr>"
         if not active_sessions else ""
     )
     no_recent = (
-        "<tr><td colspan='5' class='empty'>No recent sessions</td></tr>"
+        "<tr><td colspan='6' class='empty'>No recent sessions</td></tr>"
         if not recent_sessions else ""
     )
 
@@ -579,6 +882,51 @@ def _render_dashboard(
     call_escaped = html_lib.escape(callsign)
     pill_cls = "badge-sabm" if beacon_enabled else "badge-dm"
     pill_text = f"ON · {beacon_mins}m" if beacon_enabled else "STOPPED"
+
+    u = ultra_status or {
+        "enabled": False,
+        "connected": False,
+        "cmd_connected": False,
+        "data_connected": False,
+        "host": "127.0.0.1",
+        "port": DEFAULT_ULTRA_PORT,
+        "data_port": DEFAULT_ULTRA_PORT + 1,
+        "explicit_data_port": None,
+        "callsign": callsign.upper(),
+        "secondary_callsigns": [],
+        "bandwidth_hz": 2300,
+        "compression": False,
+        "listen_enabled": True,
+        "tnc_version": "",
+        "last_error": None,
+        "telemetry": UltraTelemetry(local_call=callsign.upper()).to_dict(),
+        "counters": {"sessions_total": 0, "bytes_rx_total": 0, "bytes_tx_total": 0},
+    }
+    ultra_enabled = bool(u.get("enabled", False))
+    ultra_connected = bool(u.get("connected", False))
+    ultra_host_esc = html_lib.escape(str(u.get("host", "127.0.0.1")))
+    ultra_port = int(u.get("port", DEFAULT_ULTRA_PORT))
+    ultra_data_port = int(u.get("data_port", ultra_port + 1))
+    ultra_explicit_dp = u.get("explicit_data_port")
+    ultra_explicit_dp_val = str(ultra_explicit_dp) if ultra_explicit_dp is not None else ""
+    ultra_call_esc = html_lib.escape(str(u.get("callsign", callsign.upper())))
+    ultra_sec_val = html_lib.escape(", ".join(u.get("secondary_callsigns") or []))
+    ultra_bw = int(u.get("bandwidth_hz", 2300))
+    ultra_comp = bool(u.get("compression", False))
+    ultra_listen = bool(u.get("listen_enabled", True))
+    ultra_ver_esc = html_lib.escape(str(u.get("tnc_version") or "—"))
+    ultra_enabled_checked = "checked" if ultra_enabled else ""
+    ultra_comp_checked = "checked" if ultra_comp else ""
+    ultra_listen_checked = "checked" if ultra_listen else ""
+    bw500_sel = "selected" if ultra_bw == 500 else ""
+    bw2300_sel = "selected" if ultra_bw == 2300 else ""
+    bw2750_sel = "selected" if ultra_bw == 2750 else ""
+    if not ultra_enabled:
+        ultra_conn_cls, ultra_conn_text = "badge-closed", "DISABLED"
+    elif ultra_connected:
+        ultra_conn_cls, ultra_conn_text = "badge-active", "CONNECTED"
+    else:
+        ultra_conn_cls, ultra_conn_text = "badge-dm", "DISCONNECTED"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -946,8 +1294,85 @@ def _render_dashboard(
       font-size: 13px;
     }}
     .cp-input:focus {{
-      outline: none;
       border-color: var(--accent);
+    }}
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    a:focus-visible {{
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }}
+    select.cp-input option {{
+      background: #0d1117;
+      color: #e6edf3;
+    }}
+    .ultra-bar {{
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }}
+    .ultra-meta-row {{
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }}
+    .ultra-metrics-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
+    }}
+    .ultra-metric {{
+      background: rgba(13, 17, 23, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }}
+    .ultra-metric .k {{
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }}
+    .ultra-metric .v {{
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+    }}
+    .ultra-actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-left: auto;
+    }}
+    .ultra-btn-danger {{
+      background: rgba(248, 81, 73, 0.14);
+      color: var(--red);
+      border: 1px solid rgba(248, 81, 73, 0.35);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .ultra-btn-danger:hover {{
+      background: rgba(248, 81, 73, 0.24);
+    }}
+    .ultra-error-banner {{
+      display: none;
+      padding: 10px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      background: rgba(248, 81, 73, 0.14);
+      color: var(--red);
+      border: 1px solid rgba(248, 81, 73, 0.35);
+    }}
+    .ultra-error-banner.visible {{
+      display: block;
     }}
     .cp-presets {{
       display: flex;
@@ -1075,13 +1500,64 @@ def _render_dashboard(
       </div>
     </div>
 
+    <section id="ultra-section" aria-label="ProjectUltra Network Modem Status">
+      <h2>
+        ⚡ ProjectUltra Network Modem
+        <span id="ultra-conn-badge" class="badge {ultra_conn_cls}">{ultra_conn_text}</span>
+        <span id="ultra-endpoint-label" class="mono muted" style="font-weight:400;text-transform:none;letter-spacing:0">{ultra_host_esc}:{ultra_port}/{ultra_data_port}</span>
+        <span id="ultra-version-label" class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">v{ultra_ver_esc}</span>
+      </h2>
+      <div class="ultra-bar">
+        <div class="ultra-meta-row">
+          <span id="ultra-state-pill" class="badge badge-rr">STATE: DISCONNECTED</span>
+          <span id="ultra-listen-pill" class="badge badge-rr">LISTEN: OFF</span>
+          <span id="ultra-ptt-pill" class="badge badge-rr">PTT: RX</span>
+          <span id="ultra-busy-pill" class="badge badge-rr">CHANNEL: CLEAR</span>
+          <span id="ultra-call-pill" class="badge badge-i">{ultra_call_esc} · BW{ultra_bw}</span>
+          <div class="ultra-actions">
+            <button type="button" id="ultra-listen-toggle-btn" class="cp-action-btn">Listen ON</button>
+            <button type="button" id="ultra-reconnect-btn" class="cp-action-btn">Reconnect</button>
+            <button type="button" id="ultra-disconnect-btn" class="btn-secondary" style="padding:6px 12px;font-size:12px">Disconnect</button>
+            <button type="button" id="ultra-abort-btn" class="ultra-btn-danger">Abort</button>
+          </div>
+        </div>
+        <div id="ultra-error-banner" class="ultra-error-banner" role="alert"></div>
+        <div class="ultra-metrics-grid">
+          <div class="ultra-metric">
+            <div class="k">Remote Peer</div>
+            <div class="v" id="ultra-remote">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Waveform / Mode</div>
+            <div class="v" id="ultra-waveform">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Link SNR</div>
+            <div class="v" id="ultra-snr">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">PHY Bitrate</div>
+            <div class="v" id="ultra-bitrate">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">TX Backlog</div>
+            <div class="v" id="ultra-backlog">0 B</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Ultra Sessions</div>
+            <div class="v" id="ultra-sessions">0</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section>
       <h2>🔗 Active Sessions <span class="count-badge" id="active-badge">{active_count}</span></h2>
       <table>
         <thead>
           <tr>
-            <th>Callsign</th><th>Status</th><th>Duration</th>
-            <th>RF → CMS</th><th>CMS → RF</th>
+            <th scope="col">Callsign</th><th scope="col">Transport</th><th scope="col">Status</th><th scope="col">Duration</th>
+            <th scope="col">RF → CMS</th><th scope="col">CMS → RF</th>
           </tr>
         </thead>
         <tbody id="active-tbody">
@@ -1095,8 +1571,8 @@ def _render_dashboard(
       <table>
         <thead>
           <tr>
-            <th>Callsign</th><th>Status</th><th>Duration</th>
-            <th>RF → CMS</th><th>CMS → RF</th>
+            <th scope="col">Callsign</th><th scope="col">Transport</th><th scope="col">Status</th><th scope="col">Duration</th>
+            <th scope="col">RF → CMS</th><th scope="col">CMS → RF</th>
           </tr>
         </thead>
         <tbody id="recent-tbody">
@@ -1226,16 +1702,70 @@ def _render_dashboard(
           <div class="cp-row">
             <div class="cp-field">
               <label for="cp-frequency-mhz">Frequency (MHz)</label>
-              <input type="number" id="cp-frequency-mhz" class="cp-input" min="1.8" max="1300" step="0.0001" value="{freq_mhz:.4f}" required>
+              <input type="number" id="cp-frequency-mhz" name="frequency_mhz" class="cp-input" min="1.8" max="1300" step="0.0001" value="{freq_mhz:.4f}" required>
             </div>
             <div class="cp-field">
               <label for="cp-grid-square">Grid Square</label>
-              <input type="text" id="cp-grid-square" class="cp-input" minlength="4" maxlength="6" value="{grid_escaped}" required>
+              <input type="text" id="cp-grid-square" name="grid_square" class="cp-input" minlength="4" maxlength="6" autocorrect="off" spellcheck="false" value="{grid_escaped}" required>
             </div>
             <div class="cp-field">
               <label for="cp-power-watts">TX Power (W)</label>
-              <input type="number" id="cp-power-watts" class="cp-input" min="1" max="1500" step="1" value="{power_watts}" required>
+              <input type="number" id="cp-power-watts" name="power_watts" class="cp-input" min="1" max="1500" step="1" value="{power_watts}" required>
             </div>
+          </div>
+        </div>
+
+        <div class="cp-group">
+          <div class="cp-group-title">
+            <span>⚡ ProjectUltra Network Modem (ultra_tnc)</span>
+          </div>
+          <div class="cp-row">
+            <label class="cp-check-label" for="cp-ultra-enabled">
+              <input type="checkbox" id="cp-ultra-enabled" name="ultra_enabled" {ultra_enabled_checked}>
+              <span>Enable ProjectUltra network TNC transport</span>
+            </label>
+          </div>
+          <div class="cp-row">
+            <div class="cp-field">
+              <label for="cp-ultra-host">TNC Host / IP</label>
+              <input type="text" id="cp-ultra-host" name="ultra_host" class="cp-input" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="shack.localdomain" value="{ultra_host_esc}" required>
+            </div>
+            <div class="cp-field" style="max-width:120px">
+              <label for="cp-ultra-port">Cmd Port</label>
+              <input type="number" id="cp-ultra-port" name="ultra_port" class="cp-input" min="1" max="65535" step="1" value="{ultra_port}" required>
+            </div>
+            <div class="cp-field" style="max-width:130px">
+              <label for="cp-ultra-data-port">Data Port (auto)</label>
+              <input type="number" id="cp-ultra-data-port" name="ultra_data_port" class="cp-input" min="1" max="65535" step="1" placeholder="port+1" value="{ultra_explicit_dp_val}">
+            </div>
+          </div>
+          <div class="cp-row">
+            <div class="cp-field">
+              <label for="cp-ultra-callsign">MYCALL Callsign</label>
+              <input type="text" id="cp-ultra-callsign" name="ultra_callsign" class="cp-input" maxlength="12" autocorrect="off" spellcheck="false" value="{ultra_call_esc}" required>
+            </div>
+            <div class="cp-field">
+              <label for="cp-ultra-bandwidth">Bandwidth</label>
+              <select id="cp-ultra-bandwidth" name="ultra_bandwidth_hz" class="cp-input">
+                <option value="500" {bw500_sel}>500 Hz (Narrowband)</option>
+                <option value="2300" {bw2300_sel}>2300 Hz (Standard HF)</option>
+                <option value="2750" {bw2750_sel}>2750 Hz (Wide HF)</option>
+              </select>
+            </div>
+          </div>
+          <div class="cp-field">
+            <label for="cp-ultra-secondary-callsigns">Secondary Callsigns (optional, comma-separated, max 4)</label>
+            <input type="text" id="cp-ultra-secondary-callsigns" name="ultra_secondary_callsigns" class="cp-input" autocorrect="off" spellcheck="false" placeholder="e.g. K7NGS-10" value="{ultra_sec_val}">
+          </div>
+          <div class="cp-row">
+            <label class="cp-check-label" for="cp-ultra-listen">
+              <input type="checkbox" id="cp-ultra-listen" name="ultra_listen" {ultra_listen_checked}>
+              <span>Auto LISTEN ON after connect</span>
+            </label>
+            <label class="cp-check-label" for="cp-ultra-compression">
+              <input type="checkbox" id="cp-ultra-compression" name="ultra_compression" {ultra_comp_checked}>
+              <span>Modem zlib compression (leave OFF for B2F)</span>
+            </label>
           </div>
         </div>
       </div>
@@ -1251,6 +1781,7 @@ def _render_dashboard(
     <a href="/sessions" style="color: var(--muted);">/sessions (JSON)</a> ·
     <a href="/frames" style="color: var(--muted);">/frames (JSON)</a> ·
     <a href="/api/settings" style="color: var(--muted);">/api/settings (JSON)</a> ·
+    <a href="/api/ultra/status" style="color: var(--muted);">/api/ultra/status (JSON)</a> ·
     rmsgateway-next v{version}
   </footer>
 
@@ -1277,6 +1808,23 @@ def _render_dashboard(
     function fmtHex(h) {{
       if (!h) return '<span style="color:var(--muted)">—</span>';
       return `<span class="hex">${{h}}</span>`;
+    }}
+
+    function escapeHtml(str) {{
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }}
+
+    function fmtTransportBadge(s) {{
+      if (s.transport === 'projectultra') {{
+        const bw = s.bandwidth_hz ? ` BW${{s.bandwidth_hz}}` : '';
+        return `<span class="badge badge-ultra">ProjectUltra${{bw}}</span>`;
+      }}
+      return '<span class="badge badge-ax25">AX.25</span>';
     }}
 
     function fmtBytes(n) {{
@@ -1314,6 +1862,151 @@ def _render_dashboard(
     const cpFrequencyMhz = document.getElementById('cp-frequency-mhz');
     const cpGridSquare = document.getElementById('cp-grid-square');
     const cpPowerWatts = document.getElementById('cp-power-watts');
+    const cpUltraEnabled = document.getElementById('cp-ultra-enabled');
+    const cpUltraHost = document.getElementById('cp-ultra-host');
+    const cpUltraPort = document.getElementById('cp-ultra-port');
+    const cpUltraDataPort = document.getElementById('cp-ultra-data-port');
+    const cpUltraCallsign = document.getElementById('cp-ultra-callsign');
+    const cpUltraBandwidth = document.getElementById('cp-ultra-bandwidth');
+    const cpUltraSecondary = document.getElementById('cp-ultra-secondary-callsigns');
+    const cpUltraListen = document.getElementById('cp-ultra-listen');
+    const cpUltraCompression = document.getElementById('cp-ultra-compression');
+
+    let latestUltraStatus = null;
+
+    function applyUltraToForm(u) {{
+      if (!u) return;
+      cpUltraEnabled.checked = Boolean(u.enabled);
+      if (u.host) cpUltraHost.value = u.host;
+      if (u.port) cpUltraPort.value = u.port;
+      cpUltraDataPort.value = u.explicit_data_port != null ? u.explicit_data_port : '';
+      if (u.callsign) cpUltraCallsign.value = u.callsign;
+      if (u.bandwidth_hz) cpUltraBandwidth.value = String(u.bandwidth_hz);
+      cpUltraSecondary.value = Array.isArray(u.secondary_callsigns) ? u.secondary_callsigns.join(', ') : '';
+      cpUltraListen.checked = Boolean(u.listen_enabled);
+      cpUltraCompression.checked = Boolean(u.compression);
+    }}
+
+    function renderUltraStatus(u) {{
+      if (!u) return;
+      latestUltraStatus = u;
+      const t = u.telemetry || {{}};
+      const c = u.counters || {{}};
+      const connBadge = document.getElementById('ultra-conn-badge');
+      const epLabel = document.getElementById('ultra-endpoint-label');
+      const verLabel = document.getElementById('ultra-version-label');
+      const statePill = document.getElementById('ultra-state-pill');
+      const listenPill = document.getElementById('ultra-listen-pill');
+      const pttPill = document.getElementById('ultra-ptt-pill');
+      const busyPill = document.getElementById('ultra-busy-pill');
+      const callPill = document.getElementById('ultra-call-pill');
+      const listenBtn = document.getElementById('ultra-listen-toggle-btn');
+      const errBanner = document.getElementById('ultra-error-banner');
+
+      if (connBadge) {{
+        if (!u.enabled) {{
+          connBadge.className = 'badge badge-closed';
+          connBadge.textContent = 'DISABLED';
+        }} else if (u.connected) {{
+          connBadge.className = 'badge badge-active';
+          connBadge.textContent = 'CONNECTED';
+        }} else {{
+          connBadge.className = 'badge badge-dm';
+          connBadge.textContent = 'DISCONNECTED';
+        }}
+      }}
+      if (epLabel) epLabel.textContent = `${{u.host}}:${{u.port}}/${{u.data_port}}`;
+      if (verLabel) verLabel.textContent = u.tnc_version ? `v${{u.tnc_version}}` : 'v—';
+      if (statePill) {{
+        const st = t.state || 'DISCONNECTED';
+        statePill.textContent = `STATE: ${{st}}`;
+        statePill.className = `badge ${{st === 'CONNECTED' ? 'badge-active' : st === 'CONNECTING' ? 'badge-disc' : 'badge-rr'}}`;
+      }}
+      if (listenPill) {{
+        const listening = Boolean(u.connected && t.listen);
+        listenPill.textContent = listening ? 'LISTEN: ON' : 'LISTEN: OFF';
+        listenPill.className = `badge ${{listening ? 'badge-sabm' : 'badge-rr'}}`;
+      }}
+      if (listenBtn) {{
+        listenBtn.textContent = u.listen_enabled ? 'Listen OFF' : 'Listen ON';
+      }}
+      if (pttPill) {{
+        pttPill.textContent = t.ptt ? 'PTT: TX' : 'PTT: RX';
+        pttPill.className = `badge ${{t.ptt ? 'badge-dm' : 'badge-rr'}}`;
+      }}
+      if (busyPill) {{
+        busyPill.textContent = t.busy ? 'CHANNEL: BUSY' : 'CHANNEL: CLEAR';
+        busyPill.className = `badge ${{t.busy ? 'badge-disc' : 'badge-rr'}}`;
+      }}
+      if (callPill) {{
+        callPill.textContent = `${{u.callsign}} · BW${{u.bandwidth_hz}}`;
+      }}
+      if (errBanner) {{
+        if (u.last_error) {{
+          errBanner.textContent = u.last_error;
+          errBanner.className = 'ultra-error-banner visible';
+        }} else {{
+          errBanner.textContent = '';
+          errBanner.className = 'ultra-error-banner';
+        }}
+      }}
+      const remoteEl = document.getElementById('ultra-remote');
+      if (remoteEl) remoteEl.textContent = u.active_remote || t.remote_call || '—';
+      const wfEl = document.getElementById('ultra-waveform');
+      if (wfEl) {{
+        const parts = [t.waveform, t.modulation, t.code_rate].filter(Boolean);
+        wfEl.textContent = parts.length ? parts.join(' / ') : '—';
+      }}
+      const snrEl = document.getElementById('ultra-snr');
+      if (snrEl) snrEl.textContent = (t.snr_valid && typeof t.snr_db === 'number') ? `${{t.snr_db.toFixed(1)}} dB` : '—';
+      const bpsEl = document.getElementById('ultra-bitrate');
+      if (bpsEl) bpsEl.textContent = t.phy_bps ? `${{t.phy_bps}} bps` : '—';
+      const backlogEl = document.getElementById('ultra-backlog');
+      if (backlogEl) backlogEl.textContent = fmtBytes(t.tx_backlog_bytes || 0);
+      const sessEl = document.getElementById('ultra-sessions');
+      if (sessEl) sessEl.textContent = String(c.sessions_total || 0);
+    }}
+
+    async function refreshUltraStatus() {{
+      try {{
+        const resp = await fetchWithTimeout('/api/ultra/status');
+        if (!resp.ok) return;
+        const u = await resp.json();
+        renderUltraStatus(u);
+      }} catch (e) {{ /* skip transient */ }}
+    }}
+
+    async function triggerUltraAction(action) {{
+      try {{
+        const resp = await fetchWithTimeout('/api/ultra/action', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ action }}),
+        }});
+        const data = await resp.json().catch(() => ({{}}));
+        if (resp.ok && data.ultra) {{
+          renderUltraStatus(data.ultra);
+          refreshGwEvents();
+        }} else if (data.error) {{
+          const errBanner = document.getElementById('ultra-error-banner');
+          if (errBanner) {{
+            errBanner.textContent = data.error;
+            errBanner.className = 'ultra-error-banner visible';
+          }}
+        }}
+      }} catch (e) {{ /* skip transient */ }}
+    }}
+
+    document.getElementById('ultra-listen-toggle-btn').addEventListener('click', () => {{
+      const next = (latestUltraStatus && latestUltraStatus.listen_enabled) ? 'listen_off' : 'listen_on';
+      triggerUltraAction(next);
+    }});
+    document.getElementById('ultra-reconnect-btn').addEventListener('click', () => triggerUltraAction('reconnect'));
+    document.getElementById('ultra-disconnect-btn').addEventListener('click', () => triggerUltraAction('disconnect'));
+    document.getElementById('ultra-abort-btn').addEventListener('click', () => triggerUltraAction('abort'));
+
+    refreshUltraStatus();
+    setInterval(refreshUltraStatus, 3000);
 
     function showFeedback(msg, isError = false) {{
       feedback.textContent = msg;
@@ -1366,6 +2059,10 @@ def _render_dashboard(
         const sub = document.getElementById('header-sub');
         const mhz = (s.frequency_hz / 1000000).toFixed(4);
         if (sub) sub.textContent = `${{mhz}} MHz · ${{s.baud_rate || 1200}} baud Packet · ${{s.grid_square}}`;
+      }}
+      if (s.ultra) {{
+        applyUltraToForm(s.ultra);
+        renderUltraStatus(s.ultra);
       }}
     }}
 
@@ -1470,6 +2167,17 @@ def _render_dashboard(
         grid_square: cpGridSquare.value.trim().toUpperCase(),
         power_watts: Math.round(Number(cpPowerWatts.value)),
       }};
+      const ultraPayload = {{
+        enabled: cpUltraEnabled.checked,
+        host: cpUltraHost.value.trim(),
+        port: Math.round(Number(cpUltraPort.value)),
+        data_port: cpUltraDataPort.value.trim() ? Math.round(Number(cpUltraDataPort.value)) : null,
+        callsign: cpUltraCallsign.value.trim().toUpperCase(),
+        secondary_callsigns: cpUltraSecondary.value.trim(),
+        bandwidth_hz: Math.round(Number(cpUltraBandwidth.value)),
+        listen_enabled: cpUltraListen.checked,
+        compression: cpUltraCompression.checked,
+      }};
       try {{
         const resp = await fetchWithTimeout('/api/settings', {{
           method: 'POST',
@@ -1482,6 +2190,22 @@ def _render_dashboard(
           return;
         }}
         applySettingsToUI(data.settings);
+
+        const uResp = await fetchWithTimeout('/api/ultra/config', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(ultraPayload),
+        }});
+        if (uResp.status !== 503) {{
+          const uData = await uResp.json().catch(() => ({{}}));
+          if (!uResp.ok) {{
+            showFeedback(uData.error || 'Failed to save ProjectUltra settings.', true);
+            return;
+          }}
+          if (uData.ultra) {{
+            renderUltraStatus(uData.ultra);
+          }}
+        }}
         refreshGwEvents();
         modal.close();
       }} catch (e) {{
@@ -1508,9 +2232,10 @@ def _render_dashboard(
 
         if (activeTbody) {{
           activeTbody.innerHTML = active.length === 0
-            ? "<tr><td colspan='5' class='empty'>No active sessions</td></tr>"
+            ? "<tr><td colspan='6' class='empty'>No active sessions</td></tr>"
             : active.map(s => `<tr>
-                <td class='call'>${{s.callsign}}</td>
+                <td class='call'>${{escapeHtml(s.callsign)}}</td>
+                <td>${{fmtTransportBadge(s)}}</td>
                 <td><span class="badge badge-active">ACTIVE</span></td>
                 <td>${{Math.round(s.duration_secs)}}s</td>
                 <td>${{fmtBytes(s.bytes_rf_to_cms)}} ↑</td>
@@ -1519,9 +2244,10 @@ def _render_dashboard(
         }}
         if (recentTbody) {{
           recentTbody.innerHTML = recent.length === 0
-            ? "<tr><td colspan='5' class='empty'>No recent sessions</td></tr>"
+            ? "<tr><td colspan='6' class='empty'>No recent sessions</td></tr>"
             : recent.map(s => `<tr>
-                <td class='call'>${{s.callsign}}</td>
+                <td class='call'>${{escapeHtml(s.callsign)}}</td>
+                <td>${{fmtTransportBadge(s)}}</td>
                 <td><span class="badge badge-closed">CLOSED</span></td>
                 <td>${{Math.round(s.duration_secs)}}s</td>
                 <td>${{fmtBytes(s.bytes_rf_to_cms)}} ↑</td>
@@ -1574,10 +2300,12 @@ def _render_dashboard(
     const KIND_LABELS = {{
       beacon:      '📡 Beacon',
       channel_reg: '🌐 Chan Reg',
+      ultra:       '⚡ Ultra',
     }};
     const KIND_CLASSES = {{
       beacon:      'badge-ui',
       channel_reg: 'badge-ua',
+      ultra:       'badge-ultra',
     }};
     const STATUS_CLASSES = {{
       ok:      'badge-sabm',
@@ -1601,13 +2329,13 @@ def _render_dashboard(
           tbody.innerHTML = events.map(ev => {{
             const kindCls  = KIND_CLASSES[ev.kind]  || 'badge-rr';
             const statCls  = STATUS_CLASSES[ev.status] || 'badge-rr';
-            const kindLabel  = KIND_LABELS[ev.kind] || ev.kind;
+            const kindLabel  = KIND_LABELS[ev.kind] || escapeHtml(ev.kind);
             return `<tr>
-              <td class="mono muted">${{ev.time}}</td>
+              <td class="mono muted">${{escapeHtml(ev.time)}}</td>
               <td><span class="badge ${{kindCls}}">${{kindLabel}}</span></td>
-              <td><span class="badge ${{statCls}}">${{ev.status.toUpperCase()}}</span></td>
-              <td>${{ev.description}}</td>
-              <td class="mono muted" style="font-size:11px">${{ev.detail || '—'}}</td>
+              <td><span class="badge ${{statCls}}">${{escapeHtml(ev.status.toUpperCase())}}</span></td>
+              <td>${{escapeHtml(ev.description)}}</td>
+              <td class="mono muted" style="font-size:11px">${{escapeHtml(ev.detail || '—')}}</td>
             </tr>`;
           }}).join('');
         }}
@@ -1646,6 +2374,8 @@ def _render_dashboard(
     .badge-i     {{ background: rgba(88,166,255,.18); color: #58a6ff; border: 1px solid rgba(88,166,255,.35); }}
     .badge-rr    {{ background: var(--surface2); color: var(--muted); border: 1px solid var(--border); }}
     .badge-ui    {{ background: rgba(56,211,203,.18); color: #38d3cb; border: 1px solid rgba(56,211,203,.35); }}
+    .badge-ultra {{ background: rgba(163,113,247,.20); color: #d2a8ff; border: 1px solid rgba(163,113,247,.42); }}
+    .badge-ax25  {{ background: rgba(88,166,255,.14); color: #79c0ff; border: 1px solid rgba(88,166,255,.32); }}
     .badge-unknown {{ background: rgba(248,81,73,.18); color: #f85149; border: 1px solid rgba(248,81,73,.35); }}
     /* Monospace helpers */
     .mono  {{ font-family: 'JetBrains Mono', monospace; font-size: 12px; }}

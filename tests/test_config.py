@@ -144,6 +144,76 @@ class TestWebConfig:
         assert cfg.port == 9090
 
 
+class TestUltraConfig:
+    def test_defaults(self):
+        with patch.dict(os.environ, {"GATEWAY_CALLSIGN": "K7NGS-5"}, clear=True):
+            import rmsgateway.config as m
+
+            cfg = m.UltraConfig.from_env()
+        assert cfg.enabled is False
+        assert cfg.host == "127.0.0.1"
+        assert cfg.port == 8300
+        assert cfg.data_port is None
+        assert cfg.effective_data_port == 8301
+        assert cfg.callsign == "K7NGS-5"
+        assert cfg.secondary_callsigns == ()
+        assert cfg.bandwidth_hz == 2300
+        assert cfg.compression is False
+        assert cfg.listen_enabled is True
+
+    def test_overrides(self):
+        env = {
+            "GATEWAY_CALLSIGN": "K7NGS-5",
+            "ULTRA_ENABLED": "true",
+            "ULTRA_HOST": "shack.localdomain",
+            "ULTRA_PORT": "8950",
+            "ULTRA_DATA_PORT": "8999",
+            "ULTRA_CALLSIGN": "k7ngs-10",
+            "ULTRA_SECONDARY_CALLSIGNS": "K7NGS-5, W1AW-1",
+            "ULTRA_BANDWIDTH_HZ": "500",
+            "ULTRA_COMPRESSION": "true",
+            "ULTRA_LISTEN": "false",
+            "ULTRA_TELEMETRY_POLL_SECS": "2.5",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            import rmsgateway.config as m
+
+            cfg = m.UltraConfig.from_env()
+        assert cfg.enabled is True
+        assert cfg.host == "shack.localdomain"
+        assert cfg.port == 8950
+        assert cfg.data_port == 8999
+        assert cfg.effective_data_port == 8999
+        assert cfg.callsign == "K7NGS-10"
+        assert cfg.secondary_callsigns == ("K7NGS-5", "W1AW-1")
+        assert cfg.bandwidth_hz == 500
+        assert cfg.compression is True
+        assert cfg.listen_enabled is False
+        assert cfg.telemetry_poll_secs == pytest.approx(2.5)
+
+    def test_invalid_bandwidth_raises(self):
+        with patch.dict(os.environ, {"ULTRA_BANDWIDTH_HZ": "1200"}, clear=True):
+            import rmsgateway.config as m
+
+            with pytest.raises(ValueError, match="ULTRA_BANDWIDTH_HZ"):
+                m.UltraConfig.from_env()
+
+    def test_kiss_disabled_and_channel_report_optional_api_key(self):
+        env = {
+            "GATEWAY_CALLSIGN": "K7NGS-5",
+            "CMS_PASSWORD": "pw",
+            "KISS_ENABLED": "false",
+            "CHANNEL_REPORT_ENABLED": "false",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            import rmsgateway.config as m
+
+            cfg = m.Config.from_env()
+        assert cfg.direwolf.enabled is False
+        assert cfg.cms.channel_report_enabled is False
+        assert cfg.cms.api_key == ""
+
+
 class TestTopLevelConfig:
     def test_from_env_builds_all_sections(self):
         env = {**_base_env(), "GATEWAY_GRID_SQUARE": "CN86rx"}
@@ -152,5 +222,8 @@ class TestTopLevelConfig:
             cfg = m.Config.from_env()
         assert cfg.gateway.callsign == "W1AW-5"
         assert cfg.direwolf.host == "direwolf.localdomain"
+        assert cfg.direwolf.enabled is True
         assert cfg.cms.host == "cms.winlink.org"
         assert cfg.web.port == 8080
+        assert cfg.ultra.enabled is False
+        assert cfg.ultra.callsign == "W1AW-5"

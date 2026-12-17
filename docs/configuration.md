@@ -20,8 +20,28 @@ Required variables will cause an immediate `EnvironmentError` on startup if miss
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
+| `KISS_ENABLED` | | `true` | Enable or disable the Direwolf KISS / AX.25 VHF transport (`true`/`false`). |
 | `DIREWOLF_HOST` | | `direwolf.localdomain` | Hostname or IP of the Direwolf KISS TCP server. |
 | `DIREWOLF_PORT` | | `8011` | TCP port for Direwolf KISS interface (set by `KISSPORT` in `direwolf.conf`). |
+
+---
+
+## ProjectUltra Network Modem (`ultra_tnc`)
+
+Connects `rmsgateway-next` over TCP to a remote or local ProjectUltra `ultra_tnc` instance (which must be started with `--bind 0.0.0.0` for LAN access). Because `ultra_tnc` enforces a single active TCP client per port, yield the port in Grid Buster (`POST /api/ultra/<port>/external-yield`) before enabling `ULTRA_ENABLED=true` against a Grid Buster-managed radio.
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `ULTRA_ENABLED` | | `false` | Enable or disable the ProjectUltra `ultra_tnc` transport (`true`/`false`). |
+| `ULTRA_HOST` | | `127.0.0.1` | Hostname or IP of the `ultra_tnc` server (e.g. `shack.localdomain`). |
+| `ULTRA_PORT` | | `8300` | TCP command port of `ultra_tnc` (e.g. `8950` for FT-991 in Grid Buster, `8300` for standalone). |
+| `ULTRA_DATA_PORT` | | `ULTRA_PORT + 1` | Optional override for the `ultra_tnc` TCP data port. |
+| `ULTRA_CALLSIGN` | | `GATEWAY_CALLSIGN` | Primary `MYCALL` callsign advertised by `ultra_tnc` (e.g. `K7NGS-5`). |
+| `ULTRA_SECONDARY_CALLSIGNS` | | *(empty)* | Up to 4 optional comma- or space-separated secondary callsigns appended to `MYCALL`. |
+| `ULTRA_BANDWIDTH_HZ` | | `2300` | Operating bandwidth sent via `BW<hz>`: `500`, `2300`, or `2750`. |
+| `ULTRA_COMPRESSION` | | `false` | Modem-level zlib compression (`COMPRESSION ON/OFF`). Keep `false` for Winlink B2F (already LZHUF-compressed). |
+| `ULTRA_LISTEN` | | `true` | Automatically send `LISTEN ON` after both TCP sockets connect and bootstrap completes. |
+| `ULTRA_TELEMETRY_POLL_SECS` | | `5.0` | Idle polling interval (seconds) for `TELEMETRY` JSON (or upstream `STATS` fallback). |
 
 ---
 
@@ -49,7 +69,8 @@ These values are reported to the Winlink station database every 30 minutes, equi
 | `CMS_PORT` | | `8772` | CMS TCP port. |
 | `CMS_API_HOST` | | `api.winlink.org` | Winlink API host for channel registration heartbeats. Alternative: `www.winlink.org` (port 8778 may be blocked by some firewalls). |
 | `CMS_API_PORT` | | `80` | Winlink API port. |
-| `CMS_API_KEY` | ✅ | — | API key for `api.winlink.org/channel/add`. Required for channel registration. |
+| `CHANNEL_REPORT_ENABLED` | | `true` | Enable periodic Winlink public directory heartbeats (`true`/`false`). When `false`, `CMS_API_KEY` is optional. |
+| `CMS_API_KEY` | ✅ (when `CHANNEL_REPORT_ENABLED=true`) | — | API key for `api.winlink.org/channel/add`. |
 
 ---
 
@@ -62,7 +83,9 @@ These values are reported to the Winlink station database every 30 minutes, equi
 
 ---
 
-## Example `.env`
+## Example `.env` Configurations
+
+### Dual-Transport (Direwolf VHF AX.25 + ProjectUltra HF/VHF)
 
 ```ini
 # Winlink Credentials
@@ -70,11 +93,21 @@ GATEWAY_CALLSIGN=K7NGS-5
 CMS_PASSWORD=your-cms-password
 CMS_CALLSIGN=K7NGS
 
-# Direwolf
+# Direwolf (VHF AX.25)
+KISS_ENABLED=true
 DIREWOLF_HOST=direwolf.localdomain
 DIREWOLF_PORT=8011
 
-# Station Info
+# ProjectUltra Network Modem (ultra_tnc)
+ULTRA_ENABLED=true
+ULTRA_HOST=shack.localdomain
+ULTRA_PORT=8950
+ULTRA_CALLSIGN=K7NGS-5
+ULTRA_BANDWIDTH_HZ=2300
+ULTRA_COMPRESSION=false
+ULTRA_LISTEN=true
+
+# Station Info (VHF channel registration)
 GATEWAY_GRID_SQUARE=CN86rx
 GATEWAY_FREQUENCY_HZ=144930000
 GATEWAY_BAUD_RATE=1200
@@ -88,12 +121,37 @@ CMS_HOST=cms.winlink.org
 CMS_PORT=8772
 CMS_API_HOST=api.winlink.org
 CMS_API_PORT=80
+CHANNEL_REPORT_ENABLED=true
 CMS_API_KEY=your-api-key
 
 # Web Dashboard
 WEB_HOST=0.0.0.0
 WEB_PORT=8080
 ```
+
+### ProjectUltra-Only (No Direwolf or `CMS_API_KEY` Required)
+
+```ini
+GATEWAY_CALLSIGN=N0CALL-5
+CMS_CALLSIGN=N0CALL
+CMS_PASSWORD=your-cms-password
+
+KISS_ENABLED=false
+CHANNEL_REPORT_ENABLED=false
+
+ULTRA_ENABLED=true
+ULTRA_HOST=192.168.1.50
+ULTRA_PORT=8300
+ULTRA_CALLSIGN=N0CALL-5
+ULTRA_BANDWIDTH_HZ=2300
+ULTRA_COMPRESSION=false
+ULTRA_LISTEN=true
+
+WEB_HOST=0.0.0.0
+WEB_PORT=8080
+```
+
+See [`docs/projectultra_guide.md`](projectultra_guide.md) for complete `ultra_tnc` setup instructions, radio conditioning, and Grid Buster handoff steps.
 
 ---
 

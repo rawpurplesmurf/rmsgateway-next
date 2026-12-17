@@ -34,7 +34,7 @@ from rmsgateway.ax25.session import (
     build_dm_frame,
 )
 from rmsgateway.cms.channel import ChannelReporter
-from rmsgateway.config import Config
+from rmsgateway.config import Config, is_ultra_config
 from rmsgateway.event_log import EventLog
 from rmsgateway.frame_log import FrameLog
 from rmsgateway.kiss.client import KissClient
@@ -45,6 +45,9 @@ from rmsgateway.telemetry import (
     init_telemetry,
     shutdown_telemetry,
 )
+from rmsgateway.ultra import DEFAULT_ULTRA_PORT
+from rmsgateway.ultra.client import UltraClient
+from rmsgateway.ultra.session import UltraSession
 
 log = logging.getLogger(__name__)
 
@@ -80,14 +83,24 @@ class Gateway:
     """
     Top-level gateway controller.
 
-    Owns the KISS client and dispatches received AX.25 frames to the
-    appropriate AX25Session (or creates one on SABM).
+    Owns the KISS (Direwolf AX.25) and ProjectUltra (ultra_tnc) clients and
+    dispatches inbound RF sessions to Winlink CMS via ProxySession.
     """
 
     def __init__(self, config: Config) -> None:
         self.cfg = config
         self.frame_log = FrameLog()
         self.event_log = EventLog()
+
+        raw_kiss_enabled = getattr(config.direwolf, "enabled", True)
+        self._kiss_enabled: bool = (
+            raw_kiss_enabled if isinstance(raw_kiss_enabled, bool) else True
+        )
+        raw_ch_enabled = getattr(config.cms, "channel_report_enabled", True)
+        self._channel_report_enabled: bool = (
+            raw_ch_enabled if isinstance(raw_ch_enabled, bool) else True
+        )
+
         self.kiss = KissClient(
             host=config.direwolf.host,
             port=config.direwolf.port,
@@ -99,10 +112,40 @@ class Gateway:
             event_log=self.event_log,
         )
         self.channel_reporter = ChannelReporter(config, event_log=self.event_log)
-        self._sessions: dict[str, AX25Session] = {}           # remote callsign → session
-        self._session_tasks: dict[str, asyncio.Task[None]] = {}  # remote callsign → task
+        self.channel_reporter.enabled = self._channel_report_enabled
+
+        ultra_cfg = getattr(config, "ultra", None)
+        if is_ultra_config(ultra_cfg):
+            self.ultra = UltraClient(
+                host=ultra_cfg.host,
+                port=ultra_cfg.port,
+                data_port=ultra_cfg.data_port,
+                callsign=ultra_cfg.callsign,
+                secondary_callsigns=ultra_cfg.secondary_callsigns,
+                bandwidth_hz=ultra_cfg.bandwidth_hz,
+                compression=ultra_cfg.compression,
+                listen_enabled=ultra_cfg.listen_enabled,
+                enabled=ultra_cfg.enabled,
+                telemetry_poll_secs=ultra_cfg.telemetry_poll_secs,
+                on_session=self._on_ultra_session_sync,
+                event_log=self.event_log,
+            )
+        else:
+            self.ultra = UltraClient(
+                host="127.0.0.1",
+                port=DEFAULT_ULTRA_PORT,
+                callsign=config.gateway.callsign,
+                enabled=False,
+                on_session=self._on_ultra_session_sync,
+                event_log=self.event_log,
+            )
+
+        self._sessions: dict[str, AX25Session] = {}               # remote callsign → session
+        self._session_tasks: dict[str, asyncio.Task[None]] = {}   # remote callsign → task
+        self._ultra_sessions: dict[str, UltraSession] = {}        # ultra:<remote> → session
+        self._ultra_session_tasks: dict[str, asyncio.Task[None]] = {}
         self._frame_tasks: set[asyncio.Task[None]] = set()
-        self._last_accept: dict[str, float] = {}              # remote callsign → last accept
+        self._last_accept: dict[str, float] = {}                  # remote callsign → last accept
         self._session_stats: list[SessionStats] = []
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -267,6 +310,88 @@ class Gateway:
                 await self.station_id.identify_now(trigger="session-end")
             log.info("[Gateway] Session ended: %s", remote_key)
 
+    # ── ProjectUltra session dispatch ─────────────────────────────────────
+
+    def _on_ultra_session_sync(self, session: UltraSession) -> None:
+        """Called by UltraClient when an inbound ProjectUltra session connects."""
+        loop = self._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                log.warning(
+                    "[Gateway] Cannot accept ProjectUltra session from %s: "
+                    "event loop unavailable",
+                    session.remote,
+                )
+                session.on_remote_disconnect()
+                return
+
+        if loop.is_closed():
+            log.warning(
+                "[Gateway] Cannot accept ProjectUltra session from %s: event loop closed",
+                session.remote,
+            )
+            session.on_remote_disconnect()
+            return
+
+        try:
+            loop.call_soon_threadsafe(self._schedule_ultra_session, session)
+        except RuntimeError as exc:
+            log.error(
+                "[Gateway] Failed to schedule ProjectUltra session from %s: %s",
+                session.remote,
+                exc,
+            )
+            session.on_remote_disconnect()
+
+    def _schedule_ultra_session(self, session: UltraSession) -> None:
+        """Spawn a ProxySession task for an inbound ProjectUltra connection."""
+        session_key = f"ultra:{session.remote}"
+        old_task = self._ultra_session_tasks.pop(session_key, None)
+        old_sess = self._ultra_sessions.pop(session_key, None)
+        if old_sess is not None and old_sess is not session:
+            old_sess.on_remote_disconnect()
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+
+        self._ultra_sessions[session_key] = session
+        task = asyncio.create_task(
+            self._run_ultra_session(session_key, session),
+            name=f"ultra-session-{session.remote}",
+        )
+        self._ultra_session_tasks[session_key] = task
+
+    async def _run_ultra_session(self, session_key: str, sess: UltraSession) -> None:
+        """Manage one complete ProjectUltra -> Winlink CMS proxy session lifecycle."""
+        proxy = ProxySession(
+            ax25_session=sess,
+            cms_host=self.cfg.cms.host,
+            cms_port=self.cfg.cms.port,
+            gateway_callsign=sess.our,
+            stats_registry=self._session_stats,
+        )
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(sess.run(), name=f"ultra-rf-{sess.remote}")
+                tg.create_task(proxy.run(), name=f"ultra-proxy-{sess.remote}")
+        except* asyncio.CancelledError:
+            log.debug("[Gateway] ProjectUltra session %s cancelled", session_key)
+        except* Exception as eg:
+            for exc in eg.exceptions:
+                log.error(
+                    "[Gateway] ProjectUltra session %s error: %s: %s",
+                    session_key,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=exc,
+                )
+        finally:
+            if self._ultra_sessions.get(session_key) is sess:
+                self._ultra_sessions.pop(session_key, None)
+                self._ultra_session_tasks.pop(session_key, None)
+            log.info("[Gateway] ProjectUltra session ended: %s", sess.remote)
+
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
     async def run(self) -> None:
@@ -280,13 +405,20 @@ class Gateway:
             station_id=self.station_id,
             channel_reporter=self.channel_reporter,
             kiss=self.kiss,
+            ultra=self.ultra,
         )
 
         try:
             async with asyncio.TaskGroup() as tg:
-                tg.create_task(self.kiss.run(), name="kiss")
-                # Wait for KISS to connect before starting ID
-                tg.create_task(self._start_after_kiss(), name="post-kiss-start")
+                if self._kiss_enabled:
+                    tg.create_task(self.kiss.run(), name="kiss")
+                    # Wait for KISS to connect before starting ID
+                    tg.create_task(self._start_after_kiss(), name="post-kiss-start")
+                elif self._channel_report_enabled:
+                    tg.create_task(self.channel_reporter.run(), name="channel-reporter")
+                # Always supervise ultra (idles on _config_event when disabled) so runtime
+                # Web UI /api/ultra/config enablement connects without restarting the pod.
+                tg.create_task(self.ultra.run(), name="ultra")
                 tg.create_task(web.run(), name="web")
         except* asyncio.CancelledError:
             log.info("[Gateway] Main task group cancelled — shutting down")
@@ -319,9 +451,13 @@ class Gateway:
         for task in list(self._frame_tasks):
             if not task.done():
                 task.cancel()
-        # Close active sessions gracefully (brief TX drain prevents dropped final B2F frames)
+        # Close active AX.25 sessions gracefully (brief TX drain prevents dropped final B2F frames)
         for sess in list(self._sessions.values()):
             await sess.close(drain=True, drain_timeout=3.0)
+        # Close active ProjectUltra sessions gracefully
+        for ultra_sess in list(self._ultra_sessions.values()):
+            await ultra_sess.close(drain=True, drain_timeout=3.0)
+        await self.ultra.stop()
         await self.kiss.stop()
         await self.channel_reporter.stop()
         await self.station_id.stop()
@@ -334,11 +470,23 @@ async def _async_main() -> None:
     _setup_logging()
     init_telemetry("rmsgateway-next")
 
+    ultra_cfg = getattr(config, "ultra", None)
+    ultra_desc = (
+        f"{ultra_cfg.host}:{ultra_cfg.port}/{ultra_cfg.effective_data_port}"
+        if is_ultra_config(ultra_cfg) and ultra_cfg.enabled
+        else "disabled"
+    )
+    kiss_enabled = getattr(config.direwolf, "enabled", True)
+    kiss_desc = (
+        f"{config.direwolf.host}:{config.direwolf.port}"
+        if (kiss_enabled if isinstance(kiss_enabled, bool) else True)
+        else "disabled"
+    )
     log.info(
-        "rmsgateway-next starting | callsign=%s | direwolf=%s:%d | cms=%s:%d",
+        "rmsgateway-next starting | callsign=%s | direwolf=%s | ultra=%s | cms=%s:%d",
         config.gateway.callsign,
-        config.direwolf.host,
-        config.direwolf.port,
+        kiss_desc,
+        ultra_desc,
         config.cms.host,
         config.cms.port,
     )

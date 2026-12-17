@@ -1,33 +1,38 @@
 # rmsgateway-next
 
-A production-grade, Python `asyncio`-based **Winlink RMS packet gateway** that bridges radio clients over AX.25/KISS to the Winlink Common Message Server network.
+A production-grade, Python `asyncio`-based **Winlink RMS gateway** that bridges radio clients over **AX.25/KISS** (Direwolf) and/or **ProjectUltra (`ultra_tnc`)** over the network to the Winlink Common Message Server network.
 
 ```
-Radio Client ──RF/AX.25──► Direwolf TNC (KISS:8011) ──TCP──► rmsgateway-next ──TCP:8772──► Winlink CMS
+VHF Radio Client ──RF/AX.25──► Direwolf TNC (KISS:8011) ──────────┐
+                                                                  ├──► rmsgateway-next ──TCP:8772──► Winlink CMS
+HF/VHF Client    ──RF/Ultra──► ProjectUltra ultra_tnc (:8950/8951)┘
 ```
 
-The gateway operates as a **transparent proxy**: it accepts AX.25 connected-mode sessions from radio clients and pipes the raw B2F payload bytes directly to and from `cms.winlink.org:8772`. The gateway has no B2F awareness — the client and CMS negotiate the protocol directly.
+The gateway operates as a **transparent proxy**: it accepts connected-mode sessions from radio clients on either AX.25 or ProjectUltra and pipes raw B2F payload bytes directly to and from `cms.winlink.org:8772`. Both transports can run concurrently in the same instance or be toggled independently.
 
 ---
 
 ## Features
 
 - **AX.25 v2.2 compliant state machine** — SABM/UA/I-frames/DISC with correct C-bit Command/Response encoding, windowed sequencing (modulo-8), and mandatory T1 (retransmit) and T3 (keepalive) timers
-- **KISS-over-TCP client** — persistent connection to Direwolf with exponential back-off reconnection
-- **Transparent B2F proxy** — raw byte pump between RF client and CMS; no B2F parsing required
+- **KISS-over-TCP client** — persistent connection to Direwolf with exponential back-off reconnection (`KISS_ENABLED`)
+- **ProjectUltra (`ultra_tnc`) network TNC client** — persistent dual-socket TCP client (`cmd_port` + `data_port`), automatic `VERSION`/`MYCALL`/`BW`/`COMPRESSION`/`LISTEN ON` bootstrap, `TELEMETRY` JSON + upstream `STATS` fallback, honest `BUFFER 0` HF ARQ drain confirmation, and runtime Web UI configuration & controls (`ULTRA_ENABLED`)
+- **Transparent B2F proxy** — transport-agnostic `RFSession` raw byte pump between RF clients and CMS; no B2F parsing required
 - **FCC Part 97.119 station ID** — plaintext UI beacon every 9 minutes
 - **Winlink channel registration** — heartbeat to `api.winlink.org` every 30 minutes
-- **Web status dashboard** — dark-mode live dashboard with Server-Sent Events and Prometheus `/metrics`
-- **Graceful shutdown** — SIGINT/SIGTERM closes active AX.25 sessions cleanly
+- **Web status dashboard** — dark-mode live dashboard with live ProjectUltra modem card, Control Panel modal, Server-Sent Events, and Prometheus `/metrics`
+- **Graceful shutdown** — SIGINT/SIGTERM drains and closes active AX.25 and ProjectUltra sessions cleanly
 
 ---
 
 ## Requirements
 
 - Python 3.11+
-- [Direwolf](https://github.com/wb2osz/direwolf) running with `KISSPORT` configured
+- At least one supported RF modem reachable over TCP (or both concurrently):
+  - [Direwolf](https://github.com/wb2osz/direwolf) running with `KISSPORT` configured (`KISS_ENABLED=true`)
+  - [ProjectUltra](https://github.com/d0wnl0ader/ProjectUltra) (`ultra_tnc`) running with TCP command/data ports enabled (`ULTRA_ENABLED=true`, `--bind 0.0.0.0` for remote LAN access)
 - A Winlink account registered as a Gateway Sysop at [winlink.org](https://winlink.org)
-- A radio tuned to the gateway frequency
+- A radio tuned to your operating frequency
 
 ---
 
@@ -53,13 +58,29 @@ Required variables:
 
 | Variable | Example | Description |
 |---|---|---|
-| `GATEWAY_CALLSIGN` | `K7NGS-5` | RF/AX.25 callsign (with SSID) |
+| `GATEWAY_CALLSIGN` | `K7NGS-5` | RF callsign (with SSID) |
 | `CMS_PASSWORD` | `hunter2` | Winlink account password |
-| `CMS_API_KEY` | `0D0C7...` | Winlink channel registration API key |
+| `CMS_API_KEY` | `0D0C7...` | Winlink channel registration API key (optional when `CHANNEL_REPORT_ENABLED=false`) |
 | `GATEWAY_GRID_SQUARE` | `CN86rx` | 6-char Maidenhead grid locator |
-| `GATEWAY_FREQUENCY_HZ` | `144930000` | Operating frequency in Hz |
+| `GATEWAY_FREQUENCY_HZ` | `144930000` | Operating frequency in Hz (for VHF channel reporting) |
 
-See `.env.example` for the full list of all optional parameters.
+See `.env.example` and [`docs/configuration.md`](docs/configuration.md) for all Direwolf KISS and ProjectUltra options.
+
+### 2b. Connecting to a ProjectUltra (`ultra_tnc`) Instance
+
+To run with a ProjectUltra modem on your network (either **alongside Direwolf** or **ProjectUltra-only** with `KISS_ENABLED=false` and `CHANNEL_REPORT_ENABLED=false`):
+
+```ini
+ULTRA_ENABLED=true
+ULTRA_HOST=shack.localdomain   # host running ultra_tnc with --bind 0.0.0.0
+ULTRA_PORT=8950                # data port defaults to ULTRA_PORT + 1 (8951)
+ULTRA_CALLSIGN=K7NGS-5
+ULTRA_BANDWIDTH_HZ=2300        # 500, 2300, or 2750
+ULTRA_COMPRESSION=false        # recommended for Winlink B2F
+ULTRA_LISTEN=true
+```
+
+For full radio conditioning, single-client / Grid Buster yield handoff, REST API examples, and troubleshooting, see **[`docs/projectultra_guide.md`](docs/projectultra_guide.md)**.
 
 ### 3. Run
 
@@ -104,28 +125,37 @@ To test AX.25 and Winlink B2F sessions over RF against `K7NGS-5` using a local *
 rmsgateway-next/
 ├── src/rmsgateway/
 │   ├── __init__.py         # Version
-│   ├── config.py           # Typed config loaded from .env
-│   ├── main.py             # Entry point — event loop, dispatcher, graceful shutdown
-│   ├── station_id.py       # FCC Part 97.119 station identification
+│   ├── config.py           # Typed config loaded from .env (Gateway, Direwolf, Ultra, CMS, Web)
+│   ├── main.py             # Entry point — dual-transport dispatcher & graceful shutdown
+│   ├── transport.py        # RFSession protocol shared by AX25Session & UltraSession
+│   ├── station_id.py       # FCC Part 97.119 station identification (AX.25 UI beacon)
 │   ├── kiss/
 │   │   ├── __init__.py     # KISS frame encode/decode
 │   │   └── client.py       # Async TCP client → Direwolf with reconnect
 │   ├── ax25/
 │   │   └── session.py      # AX.25 connected-mode state machine (T1/T3)
+│   ├── ultra/
+│   │   ├── __init__.py     # ProjectUltra line parsers, validators & telemetry state
+│   │   ├── client.py       # Dual-socket TCP client → ultra_tnc (cmd + data)
+│   │   └── session.py      # ProjectUltra RFSession (honest BUFFER 0 drain & teardown)
 │   ├── proxy/
-│   │   └── session.py      # Transparent byte pump: AX.25 ↔ CMS TCP
+│   │   └── session.py      # Transparent byte pump: RFSession ↔ CMS TCP
 │   ├── cms/
 │   │   └── channel.py      # Channel registration heartbeat → api.winlink.org
 │   └── web/
 │       └── app.py          # aiohttp status dashboard
 ├── tests/
-│   ├── test_kiss.py        # KISS encode/decode unit tests
-│   └── test_ax25.py        # AX.25 frame parsing unit tests
+│   ├── test_kiss.py                      # KISS encode/decode unit tests
+│   ├── test_ax25.py                      # AX.25 frame parsing unit tests
+│   ├── test_ultra_protocol.py            # ProjectUltra parsers, validators & telemetry tests
+│   ├── test_ultra_client.py              # Dual-socket UltraClient loopback tests
+│   └── test_ultra_session_and_proxy.py   # End-to-end ProjectUltra B2F proxy & Gateway tests
 ├── docs/
-│   ├── architecture.md     # System architecture and data flow
-│   ├── ax25_state_machine.md  # AX.25 session lifecycle and timer design
-│   ├── configuration.md    # Full configuration reference
-│   └── operations.md       # Running, monitoring, and troubleshooting
+│   ├── architecture.md                   # System architecture and data flow
+│   ├── ax25_state_machine.md             # AX.25 session lifecycle and timer design
+│   ├── projectultra_guide.md             # Complete ProjectUltra (ultra_tnc) setup & operator guide
+│   ├── configuration.md                  # Full configuration reference
+│   └── operations.md                     # Running, monitoring, and troubleshooting
 ├── pat-testing/
 │   ├── README.md           # PAT + Mobilinkd RF debug harness runbook
 │   ├── config.json.example # Sanitized Pat config (ax25+agwpe -> K7NGS-5)
@@ -158,15 +188,13 @@ make check      # all three
 
 ---
 
-## Configuration Reference
+## Documentation
 
-See [`docs/configuration.md`](docs/configuration.md) for the full reference.
-
----
-
-## Architecture
-
-See [`docs/architecture.md`](docs/architecture.md) for a full system diagram and data flow description.
+- [`docs/projectultra_guide.md`](docs/projectultra_guide.md) — Step-by-step ProjectUltra (`ultra_tnc`) setup, standalone & dual-transport `.env` recipes, Grid Buster yield handoff, REST API, and troubleshooting
+- [`docs/configuration.md`](docs/configuration.md) — Full environment variable reference
+- [`docs/architecture.md`](docs/architecture.md) — System diagram, dual-transport `RFSession` design, and concurrency model
+- [`docs/operations.md`](docs/operations.md) — Running, Kubernetes deployment, Prometheus/OTel metrics, and troubleshooting
+- [`docs/ax25_state_machine.md`](docs/ax25_state_machine.md) — AX.25 v2.2 session lifecycle and timer design
 
 ---
 

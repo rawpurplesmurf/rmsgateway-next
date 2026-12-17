@@ -32,9 +32,10 @@ from opentelemetry.trace import Status, StatusCode
 
 from rmsgateway.ax25.session import PACLEN
 from rmsgateway.telemetry import trace_operation
+from rmsgateway.transport import RFSession
 
 if TYPE_CHECKING:
-    from rmsgateway.ax25.session import AX25Session
+    pass
 
 log = logging.getLogger(__name__)
 
@@ -83,11 +84,16 @@ class SessionStats:
     """Counters for the web dashboard and Prometheus metrics."""
 
     remote_callsign: str
+    transport: str = "ax25"
     started_at: float = field(default_factory=time.monotonic)
     ended_at: float | None = None
     bytes_rf_to_cms: int = 0
     bytes_cms_to_rf: int = 0
     status: str = "active"
+    bandwidth_hz: int | None = None
+    snr_db: float | None = None
+    bitrate_bps: int | None = None
+    waveform: str | None = None
 
     @property
     def duration_secs(self) -> float:
@@ -104,26 +110,33 @@ class SessionStats:
 
 
 class ProxySession:
-    """Transparent B2F proxy session bridging an AX.25 radio client to Winlink CMS."""
+    """Transparent B2F proxy bridging an RF client (AX.25 or ProjectUltra) to Winlink CMS."""
 
     def __init__(
         self,
-        ax25_session: AX25Session,
+        ax25_session: RFSession,
         cms_host: str,
         cms_port: int,
         gateway_callsign: str,
         stats_registry: list[SessionStats] | None = None,
     ) -> None:
-        from rmsgateway.ax25.session import AX25Session
-
-        if not isinstance(ax25_session, AX25Session):
-            raise TypeError(f"ax25_session must be AX25Session, got {type(ax25_session).__name__}")
+        if not isinstance(ax25_session, RFSession):
+            raise TypeError(
+                f"ax25_session must be AX25Session or compatible RFSession, "
+                f"got {type(ax25_session).__name__}"
+            )
 
         self.ax25 = ax25_session
         self.cms_host = cms_host
         self.cms_port = cms_port
         self.gateway_callsign = gateway_callsign
-        self.stats = SessionStats(remote_callsign=ax25_session.remote)
+        transport = str(getattr(ax25_session, "transport_name", "ax25"))
+        raw_bw = getattr(ax25_session, "bandwidth_hz", None)
+        self.stats = SessionStats(
+            remote_callsign=ax25_session.remote,
+            transport=transport,
+            bandwidth_hz=raw_bw if isinstance(raw_bw, int) else None,
+        )
         self._client_callsign: str | None = None
         self._last_activity: float = time.monotonic()
         self._awaiting_client_upload: bool = False
@@ -131,22 +144,39 @@ class ProxySession:
         if stats_registry is not None:
             stats_registry.append(self.stats)
 
+    def _sync_rf_metadata(self) -> None:
+        """Mirror latest transport link metrics (SNR, bitrate, waveform) onto SessionStats."""
+        snr = getattr(self.ax25, "snr_db", None)
+        if isinstance(snr, (int, float)) and not isinstance(snr, bool):
+            self.stats.snr_db = float(snr)
+        bps = getattr(self.ax25, "bitrate_bps", None)
+        if isinstance(bps, int) and not isinstance(bps, bool):
+            self.stats.bitrate_bps = bps
+        wf = getattr(self.ax25, "waveform", None)
+        if isinstance(wf, str) and wf:
+            self.stats.waveform = wf
+
     async def run(self) -> None:
         log.info(
-            "[Proxy] Session start: %s <- %s -> %s:%d",
+            "[Proxy] Session start (%s): %s <- %s -> %s:%d",
+            self.stats.transport,
             self.gateway_callsign,
             self.ax25.remote,
             self.cms_host,
             self.cms_port,
         )
+        span_attrs: dict[str, str | int] = {
+            "gateway.callsign": self.gateway_callsign,
+            "remote.callsign": self.ax25.remote,
+            "rf.transport": self.stats.transport,
+            "cms.host": self.cms_host,
+            "cms.port": self.cms_port,
+        }
+        if self.stats.bandwidth_hz is not None:
+            span_attrs["ultra.bandwidth_hz"] = self.stats.bandwidth_hz
         with trace_operation(
             "rmsgateway.b2f.session",
-            {
-                "gateway.callsign": self.gateway_callsign,
-                "remote.callsign": self.ax25.remote,
-                "cms.host": self.cms_host,
-                "cms.port": self.cms_port,
-            },
+            span_attrs,
         ) as span:
             try:
                 await self._run_proxy()
@@ -155,11 +185,16 @@ class ProxySession:
                 span.set_status(Status(StatusCode.ERROR, str(exc)))
                 log.error("[Proxy] Error for %s: %s", self.ax25.remote, exc, exc_info=True)
             finally:
+                self._sync_rf_metadata()
                 span.set_attribute(
                     "client.callsign", self._client_callsign or self.ax25.remote
                 )
                 span.set_attribute("b2f.bytes_rf_to_cms", self.stats.bytes_rf_to_cms)
                 span.set_attribute("b2f.bytes_cms_to_rf", self.stats.bytes_cms_to_rf)
+                if self.stats.snr_db is not None:
+                    span.set_attribute("ultra.snr_db", self.stats.snr_db)
+                if self.stats.waveform is not None:
+                    span.set_attribute("ultra.waveform", self.stats.waveform)
                 await self._teardown()
 
     # ── Internal Helpers ─────────────────────────────────────────────────────
@@ -188,17 +223,25 @@ class ProxySession:
         await self.ax25.send(data)
         self.stats.bytes_cms_to_rf += len(data)
 
-    async def _wait_for_clean_disconnect(self, timeout: float = FQ_CLOSE_WAIT_SECS) -> None:
-        """Drain outbound TX frames and give the client a moment to send DISC."""
+    async def _wait_for_clean_disconnect(self, timeout: float | None = None) -> None:
+        """Drain outbound TX frames and give the client a moment to disconnect cleanly."""
+        drain_timeout = (
+            float(getattr(self.ax25, "drain_timeout_secs", FQ_CLOSE_WAIT_SECS))
+            if timeout is None
+            else timeout
+        )
+        disc_wait = float(getattr(self.ax25, "peer_disc_wait_secs", 3.0))
         drain_fn = getattr(self.ax25, "drain", None)
         if callable(drain_fn):
-            await drain_fn(timeout=timeout)
+            await drain_fn(timeout=drain_timeout)
         if not self.ax25.closed.is_set():
             # After receiving FQ\r or an error banner, B2F clients (Pat, WoAD,
-            # Winlink Express) close the link with DISC. Wait briefly so the
-            # client's DISC arrives cleanly before teardown sends DISC.
+            # Winlink Express) close the link. Wait briefly so the peer's
+            # disconnect arrives cleanly before teardown initiates disconnect.
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.ax25.closed.wait(), timeout=min(timeout, 3.0))
+                await asyncio.wait_for(
+                    self.ax25.closed.wait(), timeout=min(drain_timeout, disc_wait)
+                )
 
     def _sniff_client_metadata(self, chunk: bytes) -> None:
         """Passively extract client callsign from ``;FW:`` for logs/telemetry."""
@@ -497,7 +540,8 @@ class ProxySession:
         await self._send_to_rf(data)
 
     async def _cms_to_rf(self, cms_reader: asyncio.StreamReader) -> None:
-        """Pump raw bytes from Winlink CMS TCP socket to the AX.25 radio client."""
+        """Pump raw bytes from Winlink CMS TCP socket to the RF radio client."""
+        coalesce_limit = max(1, int(getattr(self.ax25, "coalesce_bytes", PACLEN)))
         while not self.ax25.closed.is_set():
             chunk = await cms_reader.read(READ_CHUNK)
             if not chunk:
@@ -505,10 +549,11 @@ class ProxySession:
                 return
 
             self._touch_activity()
+            self._sync_rf_metadata()
             buf = bytearray(chunk)
 
-            # Coalesce tiny adjacent CMS writes (e.g. FC + F>) up to PACLEN
-            while len(buf) < PACLEN:
+            # Coalesce tiny adjacent CMS writes (e.g. FC + F>) up to transport chunk size
+            while len(buf) < coalesce_limit:
                 try:
                     more = await asyncio.wait_for(
                         cms_reader.read(READ_CHUNK),

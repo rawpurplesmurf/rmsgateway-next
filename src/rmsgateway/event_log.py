@@ -32,7 +32,7 @@ class EventEntry:
     """One gateway event snapshot."""
 
     ts: float          # time.time() at occurrence
-    kind: str          # "beacon" | "channel_reg"
+    kind: str          # "beacon" | "channel_reg" | "ultra"
     status: str        # "ok" | "error" | "warning"
     description: str   # one-line human summary
     detail: str = ""   # extra context (HTTP status, error message, …)
@@ -109,6 +109,23 @@ class EventLog:
                 ts=time.time(),
                 kind="channel_reg",
                 status="ok" if success else ("warning" if http_status else "error"),
+                description=description,
+                detail=detail,
+            ))
+
+    def record_ultra(
+        self,
+        description: str,
+        *,
+        status: str = "ok",
+        detail: str = "",
+    ) -> None:
+        """Record a ProjectUltra TNC lifecycle or session event."""
+        with contextlib.suppress(Exception):
+            self._log.append(EventEntry(
+                ts=time.time(),
+                kind="ultra",
+                status=status if status in ("ok", "warning", "error") else "ok",
                 description=description,
                 detail=detail,
             ))

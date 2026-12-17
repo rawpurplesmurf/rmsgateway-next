@@ -2,49 +2,47 @@
 
 ## Overview
 
-`rmsgateway-next` is a transparent Layer-2 proxy that connects Winlink radio clients (via AX.25/KISS over RF) to the Winlink Common Message Server (CMS) over the internet. The gateway does not parse or terminate the Winlink B2F application protocol — it pipes raw bytes in both directions.
+`rmsgateway-next` is a transparent Layer-2 proxy that connects Winlink radio clients (via **AX.25/KISS** over Direwolf and/or **ProjectUltra `ultra_tnc`** over TCP) to the Winlink Common Message Server (CMS) over the internet. Both transports implement the shared `RFSession` protocol (`src/rmsgateway/transport.py`), allowing `ProxySession` to pipe raw Winlink B2F bytes bidirectionally without duplicating CMS logic.
 
 ## Data Flow
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                         rmsgateway-next                                     │
 │                                                                             │
-│  ┌──────────────┐   KISS/TCP   ┌──────────────┐   raw bytes   ┌──────────┐ │
-│  │ KissClient   │◄────────────►│ AX25Session  │◄─────────────►│  Proxy   │ │
-│  │ (TCP client) │              │ (state mach.)│               │ Session  │ │
-│  └──────┬───────┘              └──────────────┘               └────┬─────┘ │
-│         │ on_frame callback                                  TCP:8772       │
-│         ├─────────────────────────────────┐                        ▼       │
-│         │ raw AX.25 frames                ▼               ┌────────────────┐│
-│  ┌──────┴──────┐                  ┌──────────────┐        │ cms.winlink.org││
-│  │ StationID   │                  │  FrameLog    │        │ (CMS network)  ││
-│  │ (FCC ID     │                  │  deque(200)  │        └────────────────┘│
-│  │  beacon)    │                  │  (debug log) │                           │
-│  └─────────────┘                  └──────┬───────┘                           │
-│                                          │ /frames JSON                      │
-│  ┌─────────────────┐   HTTP GET   ┌──────┴────────────────────────────────┐ │
-│  │ ChannelReporter │─────────────►│  api.winlink.org:80 /channel/add      │ │
-│  │ (30min heartbt) │              │  (Winlink station database)            │ │
-│  └─────────────────┘              └───────────────────────────────────────┘ │
-│                                                                             │  ┌─────────────────┐                                                        │
-│  │   EventLog      │  → /gateway-events  (beacons + channel registrations)    │
-│  │   deque(100)    │                                                        │
-│  └─────────────────┘                                                        │
+│  ┌──────────────┐   KISS/TCP   ┌──────────────┐                             │
+│  │ KissClient   │◄────────────►│ AX25Session  │───┐  RFSession   ┌────────┐ │
+│  │ (TCP :8011)  │              │ (state mach.)│   ├─────────────►│ Proxy  │ │
+│  └──────┬───────┘              └──────────────┘   │  raw bytes   │ Session│ │
+│         │ on_frame                                │              └───┬────┘ │
+│         ├──────────────────────┐                  │                  │      │
+│         ▼                      ▼                  │              TCP:8772   │
+│  ┌─────────────┐       ┌──────────────┐           │                  ▼      │
+│  │ StationID   │       │  FrameLog    │           │         ┌──────────────┐│
+│  │ (VHF AX.25  │       │  deque(200)  │           │         │cms.winlink.  ││
+│  │  UI beacon) │       └──────────────┘           │         │org (CMS)     ││
+│  └─────────────┘                                  │         └──────────────┘│
+│                                                   │                         │
+│  ┌──────────────┐  cmd + data  ┌──────────────┐   │                         │
+│  │ UltraClient  │◄────────────►│ UltraSession │───┘                         │
+│  │ (:8300/8301  │   TCP pair   │ (BUFFER 0    │                             │
+│  │  or 8950/51) │              │  ARQ drain)  │                             │
+│  └──────────────┘              └──────────────┘                             │
 │                                                                             │
-│  ┌─────────────────┐                                                        │
-│  │   WebApp        │  → http://host:8080  (dashboard, /metrics, /frames,    │
-│  │                 │                       /gateway-events, SSE)             │
-│  └─────────────────┘                                                        │
-└─────────────────────────────────────────────────────────────────────────────┘
-         ▲
-         │ KISS-over-TCP (port 8011)
-         ▼
-┌────────────────────┐         ┌──────────────────────────────────────┐
-│  Direwolf TNC      │◄──RF────│  Radio Client (Winlink Express, etc) │
-│  direwolf.local:   │         │  operating on 144.930 MHz / 1200 baud│
-│  8011              │         └──────────────────────────────────────┘
-└────────────────────┘
+│  ┌─────────────────┐   HTTP GET   ┌───────────────────────────────────────┐ │
+│  │ ChannelReporter │─────────────►│  api.winlink.org:80 /channel/add      │ │
+│  └─────────────────┘              └───────────────────────────────────────┘ │
+│  ┌─────────────────┐              ┌───────────────────────────────────────┐ │
+│  │ EventLog (100)  │─────────────►│  WebApp :8080 (/, /api/ultra/*, SSE,  │ │
+│  └─────────────────┘              │  /sessions, /frames, /metrics, /hz)   │ │
+│                                   └───────────────────────────────────────┘ │
+└─────────▲──────────────────────────────────────────▲────────────────────────┘
+          │ KISS-over-TCP (8011)                     │ ProjectUltra TCP (cmd + data)
+          ▼                                          ▼
+┌────────────────────┐                     ┌───────────────────────┐
+│  Direwolf TNC      │◄──VHF AX.25──       │ ProjectUltra ultra_tnc│◄──HF/VHF ARQ──
+│  direwolf.local    │   Radio Client      │ shack.localdomain     │   Radio Client
+└────────────────────┘                     └───────────────────────┘
 ```
 
 ## Component Responsibilities
@@ -70,14 +68,22 @@ The KISS client calls an `on_frame` callback (or populates a queue) for each rec
 - Handles DISC → responds with UA and closes
 - Handles re-SABM while connected → re-confirms with UA
 
+### `ultra/` — ProjectUltra (`ultra_tnc`) Network TNC Layer
+
+| Module | Role |
+|---|---|
+| `__init__.py` | Callsign/host validators, `ultra_tnc` command-line parsers (`VERSION`, `CONNECTED`, `BUFFER`, `SN`, `BITRATE`, `TELEMETRY`, `STATS`), and `UltraTelemetry` state |
+| `client.py` | `UltraClient` — persistent dual-socket TCP client connecting `cmd_port` **first** then `data_port` (matching `TNCServer::evictCmdClient()` semantics), deferring `LISTEN ON` until both sockets and `VERSION`/`MYCALL`/`BW<hz>`/`COMPRESSION` succeed, probing `TELEMETRY` JSON with automatic fallback to `STATS`, enforcing OS TCP keepalive + 95 s liveness timeout, and detecting rapid single-client eviction loops |
+| `session.py` | `UltraSession` — `RFSession` adapter using `4096`-byte B2F burst coalescing, honest `BUFFER 0` ARQ drain confirmation (with `1.2 s` fallback `BUFFER\r` poll), and graceful `DISCONNECT` / `ABORT` teardown |
+
 ### `proxy/` — Transparent Winlink CMS Proxy
 
-`ProxySession` opens a TCP connection to `cms.winlink.org:8772`, completes the Winlink CMS Telnet login transparently on the radio client's behalf (`Callsign :` → client base callsign, `Password :` → `CMSTelnet`), coalesces the initial CMS B2F banner (`*** <gw> Connected to CMS`, `[WL2K-...]`, `;PQ:`, `CMS>`) into a single RF transmission, and then runs two concurrent byte pumps:
+`ProxySession` accepts any `RFSession` (`AX25Session` or `UltraSession`), opens a TCP connection to `cms.winlink.org:8772`, completes the Winlink CMS Telnet login transparently on the radio client's behalf (`Callsign :` → client base callsign, `Password :` → `CMSTelnet`), coalesces the initial CMS B2F banner (`*** <gw> Connected to CMS`, `[WL2K-...]`, `;PQ:`, `CMS>`) into a single RF transmission, and runs two concurrent byte pumps:
 
-- **RF→CMS**: reads I-frame payloads from the AX.25 session, writes byte-for-byte to the CMS TCP socket, passively tracks `;FW:` for telemetry, and pauses AX.25 T1 during active client multi-frame uploads following CMS `FS +`
-- **CMS→RF**: reads from the CMS TCP socket, coalesces adjacent tiny TCP segments (up to `PACLEN`), filters standalone CMS keepalives (`;;;;;;`), resumes AX.25 T1, and queues bytes as `PACLEN`-segmented I-frames on the AX.25 session
+- **RF→CMS**: reads payloads from the RF session, writes byte-for-byte to the CMS TCP socket, passively tracks `;FW:` for telemetry, and pauses AX.25 T1 during active client multi-frame uploads following CMS `FS +`
+- **CMS→RF**: reads from the CMS TCP socket, coalesces adjacent tiny TCP segments (up to `session.coalesce_bytes`: `128 B` on AX.25, `4096 B` on ProjectUltra), filters standalone CMS keepalives (`;;;;;;`), resumes AX.25 T1, and writes payload bytes to the RF session
 
-An inactivity timeout (300 seconds) protects against hung sessions. When CMS closes TCP cleanly (e.g. immediately after sending `FQ\r`), the proxy drains outbound AX.25 frames and waits briefly for the radio client's `DISC` before tearing down the link.
+An inactivity timeout (300 seconds) protects against hung sessions. When CMS closes TCP cleanly (e.g. immediately after sending `FQ\r`), the proxy drains outbound RF buffers (`15 s` AX.25 / `90 s` ProjectUltra) and waits briefly for peer disconnect (`3 s` AX.25 / `10 s` ProjectUltra) before tearing down the link.
 
 ### `cms/` — CMS Channel Registration
 
@@ -99,23 +105,24 @@ An `aiohttp` web application providing:
 | `GET /sessions` | JSON array of recent session stats |
 | `GET /events` | Server-Sent Events stream (active session count) |
 | `GET /frames` | JSON array of last N raw frames received from Direwolf (debug) |
-| `GET /gateway-events` | JSON array of up to 100 recent beacons and channel registrations |
+| `GET /gateway-events` | JSON array of up to 100 recent beacons, channel registrations, and ProjectUltra events |
+| `GET /api/ultra/status` | JSON live ProjectUltra TNC connection, telemetry, and counter snapshot |
+| `POST /api/ultra/config` | Validate and apply runtime ProjectUltra endpoint, callsign, bandwidth, and enablement settings |
+| `POST /api/ultra/action` | Trigger ProjectUltra control actions (`reconnect`, `listen_on`, `listen_off`, `disconnect`, `abort`) |
 | `GET /metrics` | Prometheus plain-text exposition format |
 
 ### `main.py` — Entry Point and Dispatcher
 
 Startup sequence:
-1. Load `Config.from_env()`
-2. Start `KissClient.run()` as a task
-3. Wait for KISS connection (`kiss.wait_connected()`)
-4. Start `StationID.run()` — immediately transmits beacon
-5. Start `ChannelReporter.run()` — immediately registers channel
-6. Start `WebApp.run()`
-7. Process received AX.25 frames — dispatch to existing `AX25Session` or create a new one on SABM
-8. For each new session: spawn `ProxySession.run()` + `AX25Session.run()` in a `TaskGroup`
-9. On session end: transmit FCC station ID; clean up session map
+1. Load `Config.from_env()` (`GatewayConfig`, `DirewolfConfig`, `UltraConfig`, `CmsConfig`, `WebConfig`)
+2. If `KISS_ENABLED=true`: start `KissClient.run()` and wait for KISS connection before starting `StationID.run()` and `ChannelReporter.run()`
+3. If `KISS_ENABLED=false` and `CHANNEL_REPORT_ENABLED=true`: start `ChannelReporter.run()` directly
+4. Always start `UltraClient.run()` (connects immediately when `ULTRA_ENABLED=true`, or idles quietly on `_config_event` when `false` so runtime Web UI enablement wakes immediately without a pod restart)
+5. Start `WebApp.run()`
+6. Dispatch incoming AX.25 `SABM` frames to `AX25Session` and incoming ProjectUltra `CONNECTED` events to `UltraSession`, spawning `ProxySession.run()` + `<session>.run()` in a per-session `TaskGroup`
+7. On AX.25 session end: transmit FCC station ID (suppressed on re-`SABM`); ProjectUltra sessions do not trigger the VHF AX.25 beacon
 
-SIGINT and SIGTERM trigger graceful shutdown: all active sessions are disconnected cleanly before the event loop exits. If any top-level service task (`KissClient`, `_start_after_kiss`, or `WebApp`) exits with an unhandled exception, `Gateway.run()` logs all sub-exceptions and propagates the `ExceptionGroup` so `_async_main()` runs `gateway.stop()`, flushes telemetry, and exits non-zero rather than hanging on signal wait. Malformed AX.25 frames are logged with length and hex context in `_parse_frame()` and dropped without terminating active sessions.
+SIGINT and SIGTERM trigger graceful shutdown: all active AX.25 and ProjectUltra sessions are drained and disconnected cleanly before `UltraClient`, `KissClient`, `ChannelReporter`, and `StationID` stop. If any top-level service task (`KissClient`, `UltraClient`, `_start_after_kiss`, or `WebApp`) exits with an unhandled exception, `Gateway.run()` logs all sub-exceptions and propagates the `ExceptionGroup` so `_async_main()` runs `gateway.stop()`, flushes telemetry, and exits non-zero rather than hanging on signal wait. Malformed AX.25 frames are logged with length and hex context in `_parse_frame()` and dropped without terminating active sessions.
 
 ## Key Design Decisions
 
@@ -135,14 +142,11 @@ SIGINT and SIGTERM trigger graceful shutdown: all active sessions are disconnect
 
 The entire gateway runs in a single OS thread using `asyncio`. All I/O is non-blocking:
 
-- KISS RX/TX: two coroutines in a `TaskGroup`
-- AX25 session management: one `run()` coroutine per session (drives TX queue)
+- KISS RX/TX: two coroutines coordinated via `asyncio.wait(..., FIRST_COMPLETED)`
+- ProjectUltra cmd/data/telemetry: concurrent RX pumps + telemetry/liveness watchdog coordinated via `asyncio.wait(..., FIRST_COMPLETED)` with serialized command lock
+- RF session management: one `run()` coroutine per `AX25Session` or `UltraSession`
 - Proxy session: two coroutines per session in a `TaskGroup` (`rf→cms`, `cms→rf`)
-- Timer callbacks: `asyncio.create_task()` for T1/T3
+- Timer callbacks: `asyncio.create_task()` for AX.25 T1/T3
 - Web server: `aiohttp` integrated into the same event loop
 
-No threads, no locks, no shared mutable state between sessions.
-
-## Deployment
-
-See [`operations.md`](operations.md) for deployment and monitoring details.
+See [`projectultra_guide.md`](projectultra_guide.md) for the full ProjectUltra protocol and operator guide, and [`operations.md`](operations.md) for deployment and monitoring details.

@@ -217,6 +217,48 @@ GATEWAY_GAUGE_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "Currently active proxy sessions",
         "1",
     ),
+    (
+        "rmsgateway_ultra_enabled",
+        "ultra_enabled",
+        "1 when ProjectUltra network TNC transport is enabled",
+        "1",
+    ),
+    (
+        "rmsgateway_ultra_connected",
+        "ultra_connected",
+        "1 when ProjectUltra cmd and data TCP links are connected",
+        "1",
+    ),
+    (
+        "rmsgateway_ultra_listening",
+        "ultra_listening",
+        "1 when ProjectUltra TNC is listening for incoming RF calls",
+        "1",
+    ),
+    (
+        "rmsgateway_ultra_ptt",
+        "ultra_ptt",
+        "1 when ProjectUltra TNC PTT is actively keyed",
+        "1",
+    ),
+    (
+        "rmsgateway_ultra_snr_db",
+        "ultra_snr_db",
+        "Latest ProjectUltra RF channel SNR in dB",
+        "dB",
+    ),
+    (
+        "rmsgateway_ultra_bitrate_bps",
+        "ultra_bitrate_bps",
+        "Latest ProjectUltra PHY data rate in bps",
+        "bit/s",
+    ),
+    (
+        "rmsgateway_ultra_tx_backlog_bytes",
+        "ultra_tx_backlog_bytes",
+        "Current ProjectUltra unacknowledged TX buffer depth in bytes",
+        "By",
+    ),
 )
 
 GATEWAY_COUNTER_SPECS: tuple[tuple[str, str, str, str], ...] = (
@@ -268,11 +310,29 @@ GATEWAY_COUNTER_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "Total failed Winlink CMS channel registration attempts",
         "1",
     ),
+    (
+        "rmsgateway_ultra_sessions_total",
+        "ultra_sessions_total",
+        "Total inbound ProjectUltra RF sessions accepted",
+        "1",
+    ),
+    (
+        "rmsgateway_ultra_bytes_rx_total",
+        "ultra_bytes_rx_total",
+        "Total raw payload bytes received from ProjectUltra data port",
+        "By",
+    ),
+    (
+        "rmsgateway_ultra_bytes_tx_total",
+        "ultra_bytes_tx_total",
+        "Total raw payload bytes transmitted to ProjectUltra data port",
+        "By",
+    ),
 )
 
 
 def register_gateway_metrics(
-    stats_snapshot_fn: Callable[[], dict[str, int]],
+    stats_snapshot_fn: Callable[[], Mapping[str, int | float]],
 ) -> None:
     """Register OpenTelemetry observable gauges/counters for gateway telemetry."""
     meter = metrics.get_meter(DEFAULT_SERVICE_NAME)
@@ -301,7 +361,7 @@ def register_gateway_metrics(
         )
 
 
-def format_prometheus_metrics(snap: dict[str, int]) -> str:
+def format_prometheus_metrics(snap: Mapping[str, int | float]) -> str:
     """Render gateway telemetry snapshot in Prometheus plain-text exposition format."""
     lines: list[str] = []
     for metric_name, snap_key, desc, _unit in GATEWAY_GAUGE_SPECS:

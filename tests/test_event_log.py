@@ -135,6 +135,15 @@ class TestEventLog:
         for key in ("ts", "time", "kind", "status", "description", "detail"):
             assert key in d, f"Missing key: {key}"
 
+    def test_record_ultra_event(self):
+        el = EventLog()
+        el.record_ultra("Connected to ProjectUltra shack.localdomain:8950", status="ok", detail="v0.3")
+        entry = el.to_list()[0]
+        assert entry["kind"] == "ultra"
+        assert entry["status"] == "ok"
+        assert "ProjectUltra" in entry["description"]
+        assert entry["detail"] == "v0.3"
+
     def test_empty_log_is_still_truthy(self):
         """An empty EventLog must be truthy.
 
