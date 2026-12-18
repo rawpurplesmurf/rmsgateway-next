@@ -185,6 +185,18 @@ class WebApp:
         )
         raw_kiss_enabled = getattr(getattr(self.cfg, "direwolf", None), "enabled", True)
         kiss_enabled = raw_kiss_enabled if isinstance(raw_kiss_enabled, bool) else True
+        raw_kiss_connected = (
+            getattr(self.kiss, "is_connected", False) if self.kiss is not None else False
+        )
+        kiss_connected = raw_kiss_connected if isinstance(raw_kiss_connected, bool) else False
+        raw_kiss_host = getattr(getattr(self.cfg, "direwolf", None), "host", "127.0.0.1")
+        kiss_host = raw_kiss_host if isinstance(raw_kiss_host, str) else "127.0.0.1"
+        raw_kiss_port = getattr(getattr(self.cfg, "direwolf", None), "port", 8011)
+        kiss_port = (
+            raw_kiss_port
+            if isinstance(raw_kiss_port, int) and not isinstance(raw_kiss_port, bool)
+            else 8011
+        )
         return {
             "beacon_enabled": beacon_enabled,
             "beacon_interval_secs": beacon_interval_secs,
@@ -197,6 +209,9 @@ class WebApp:
             "power_watts": self.cfg.gateway.power_watts,
             "baud_rate": self.cfg.gateway.baud_rate,
             "kiss_enabled": kiss_enabled,
+            "kiss_connected": kiss_connected,
+            "kiss_host": kiss_host,
+            "kiss_port": kiss_port,
             "ultra": self._ultra_status_dict(),
             "mercury": self._mercury_status_dict(),
             "ardop": self._ardop_status_dict(),
@@ -1324,6 +1339,11 @@ class WebApp:
             channel_report_enabled=settings["channel_report_enabled"],
             channel_report_interval_secs=settings["channel_report_interval_secs"],
             power_watts=settings["power_watts"],
+            baud_rate=settings["baud_rate"],
+            kiss_enabled=settings["kiss_enabled"],
+            kiss_connected=settings["kiss_connected"],
+            kiss_host=settings["kiss_host"],
+            kiss_port=settings["kiss_port"],
             ultra_status=settings["ultra"],
             mercury_status=settings["mercury"],
             ardop_status=settings["ardop"],
@@ -1592,6 +1612,24 @@ class WebApp:
 
 # ── HTML renderer ─────────────────────────────────────────────────────────────
 
+def _safe_inline_json(obj: Any) -> str:
+    """Serialize *obj* to ASCII-only JSON safe for embedding inside ``<script>``.
+
+    ``ensure_ascii=True`` escapes all control characters (U+0000-U+001F) and
+    non-ASCII characters including U+2028/U+2029 as ``\\uXXXX`` sequences, while
+    explicitly replacing ``&``, ``<``, and ``>`` prevents HTML/``</script>``
+    breakout in inline script contexts.
+    """
+    return (
+        json.dumps(obj, ensure_ascii=True)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def _fmt_bytes(n: int) -> str:
     if n < 1024:
         return f"{n} B"
@@ -1652,6 +1690,11 @@ def _render_dashboard(
     channel_report_enabled: bool = True,
     channel_report_interval_secs: int = HEARTBEAT_INTERVAL,
     power_watts: int = 10,
+    baud_rate: int = 1200,
+    kiss_enabled: bool = True,
+    kiss_connected: bool = False,
+    kiss_host: str = "127.0.0.1",
+    kiss_port: int = 8011,
     ultra_status: dict[str, Any] | None = None,
     mercury_status: dict[str, Any] | None = None,
     ardop_status: dict[str, Any] | None = None,
@@ -1847,6 +1890,352 @@ def _render_dashboard(
     else:
         a_conn_cls, a_conn_text = "badge-dm", "DISCONNECTED"
 
+    kiss_host_esc = html_lib.escape(str(kiss_host))
+    if not kiss_enabled:
+        ax25_conn_cls, ax25_conn_text = "badge-closed", "DISABLED"
+    elif kiss_connected:
+        ax25_conn_cls, ax25_conn_text = "badge-active", "CONNECTED"
+    else:
+        ax25_conn_cls, ax25_conn_text = "badge-dm", "DISCONNECTED"
+
+    m_freq_hz = int(m.get("frequency_hz", 0))
+    m_dial_hz = int(m.get("dial_frequency_hz") or (center_to_usb_dial_hz(m_freq_hz) if m_freq_hz else 0))
+    m_freq_label = (
+        f"{m_dial_hz / 1_000_000:.4f} MHz USB ({m_freq_hz / 1_000_000:.4f} ctr)"
+        if m_freq_hz
+        else "—"
+    )
+    a_freq_hz = int(a.get("frequency_hz", 0))
+    a_dial_hz = max(0, a_freq_hz - 1500) if a_freq_hz >= 1500 else 0
+    a_freq_label = (
+        f"{a_dial_hz / 1_000_000:.4f} MHz USB ({a_freq_hz / 1_000_000:.4f} ctr)"
+        if a_freq_hz
+        else "—"
+    )
+
+    def _ov_state(enabled_flag: bool, connected_flag: bool) -> tuple[str, str, str]:
+        if not enabled_flag:
+            return "ov-off", "badge-closed", "○ OFF"
+        if connected_flag:
+            return "ov-live", "badge-active", "● LIVE"
+        return "ov-warn", "badge-dm", "▲ RECONNECTING"
+
+    ax25_ov_cls, ax25_ov_badge, ax25_ov_txt = _ov_state(kiss_enabled, kiss_connected)
+    m_ov_cls, m_ov_badge, m_ov_txt = _ov_state(m_enabled, m_connected)
+    u_ov_cls, u_ov_badge, u_ov_txt = _ov_state(ultra_enabled, ultra_connected)
+    a_ov_cls, a_ov_badge, a_ov_txt = _ov_state(a_enabled, a_connected)
+
+    active_names: list[str] = []
+    inactive_names: list[str] = []
+    header_parts: list[str] = []
+    if kiss_enabled:
+        active_names.append("AX.25")
+        header_parts.append(f"AX.25 {freq_mhz:.4f} MHz ({baud_rate} bd)")
+    else:
+        inactive_names.append("AX.25")
+    if m_enabled:
+        active_names.append("Mercury")
+        m_hdr = f"{m_dial_hz / 1_000_000:.4f} MHz USB" if m_dial_hz else f"BW{m_bw}"
+        header_parts.append(f"Mercury {m_hdr}")
+    else:
+        inactive_names.append("Mercury")
+    if ultra_enabled:
+        active_names.append("ProjectUltra")
+        header_parts.append(f"ProjectUltra BW{ultra_bw}")
+    else:
+        inactive_names.append("ProjectUltra")
+    if a_enabled:
+        active_names.append("ARDOP")
+        a_hdr = f"{a_dial_hz / 1_000_000:.4f} MHz USB" if a_dial_hz else a_bw
+        header_parts.append(f"ARDOP {a_hdr}")
+    else:
+        inactive_names.append("ARDOP")
+
+    header_sub_text = (
+        " · ".join([*header_parts, grid_escaped])
+        if header_parts
+        else f"No active transports · {grid_escaped}"
+    )
+    active_transports_count = f"{len(active_names)} / 4"
+    active_transports_sub = " · ".join(active_names) if active_names else "All transports disabled"
+    inactive_summary_text = (
+        f"Disabled Transports ({len(inactive_names)}): {', '.join(inactive_names)}"
+        if inactive_names
+        else "Disabled Transports (0)"
+    )
+    inactive_hidden_attr = "" if inactive_names else "hidden"
+    active_empty_hidden_attr = "hidden" if active_names else ""
+
+    ax25_btn_dis = "" if kiss_enabled else "disabled"
+    m_btn_dis = "" if m_enabled else "disabled"
+    u_btn_dis = "" if ultra_enabled else "disabled"
+    a_btn_dis = "" if a_enabled else "disabled"
+
+    ax25_card_cls = "transport-section transport-live" if (kiss_enabled and kiss_connected) else ("transport-section transport-warn" if kiss_enabled else "transport-section transport-disabled")
+    m_card_cls = "transport-section transport-live" if (m_enabled and m_connected) else ("transport-section transport-warn" if m_enabled else "transport-section transport-disabled")
+    u_card_cls = "transport-section transport-live" if (ultra_enabled and ultra_connected) else ("transport-section transport-warn" if ultra_enabled else "transport-section transport-disabled")
+    a_card_cls = "transport-section transport-live" if (a_enabled and a_connected) else ("transport-section transport-warn" if a_enabled else "transport-section transport-disabled")
+
+    ax25_beacon_cls = "badge-ui" if beacon_enabled else "badge-rr"
+    ax25_beacon_txt = f"RF ID: ON · {beacon_mins}m" if beacon_enabled else "RF ID: OFF"
+    ax25_winlink_cls = "badge-sabm" if channel_report_enabled else "badge-rr"
+    ax25_winlink_txt = "WINLINK: ON" if channel_report_enabled else "WINLINK: OFF"
+    m_winlink_cls = "badge-sabm" if m.get("channel_report_enabled", False) else "badge-rr"
+    m_winlink_txt = f"WINLINK: {m_svc_esc}" if m.get("channel_report_enabled", False) else "WINLINK: OFF"
+    a_winlink_cls = "badge-sabm" if a.get("channel_report_enabled", False) else "badge-rr"
+    a_winlink_txt = f"WINLINK: {a_svc_esc}" if a.get("channel_report_enabled", False) else "WINLINK: OFF"
+
+    ax25_section_html = f"""    <section id="ax25-section" class="{ax25_card_cls}" data-transport="ax25" aria-label="Direwolf AX.25 Packet TNC Status">
+      <h2>
+        📻 Direwolf AX.25 Packet TNC
+        <span id="ax25-conn-badge" class="badge {ax25_conn_cls}">{ax25_conn_text}</span>
+        <span id="ax25-endpoint-label" class="mono muted" style="font-weight:400;text-transform:none;letter-spacing:0">{kiss_host_esc}:{kiss_port}</span>
+        <span id="ax25-freq-header" class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">{freq_mhz:.4f} MHz · {baud_rate} bd</span>
+      </h2>
+      <div class="ultra-bar">
+        <div class="ultra-meta-row">
+          <span id="ax25-call-pill" class="badge badge-ax25">{call_escaped} · PKT{baud_rate}</span>
+          <span id="ax25-beacon-pill" class="badge {ax25_beacon_cls}">{ax25_beacon_txt}</span>
+          <span id="ax25-winlink-pill" class="badge {ax25_winlink_cls}">{ax25_winlink_txt}</span>
+          <div class="ultra-actions">
+            <button type="button" id="ax25-send-id-btn" class="cp-action-btn" {ax25_btn_dis}>Send Station ID</button>
+          </div>
+        </div>
+        <div class="ultra-metrics-grid">
+          <div class="ultra-metric">
+            <div class="k">Frequency</div>
+            <div class="v" id="ax25-freq-val">{freq_mhz:.4f} MHz</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Modulation</div>
+            <div class="v" id="ax25-baud-val">AFSK {baud_rate} bd</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">KISS Endpoint</div>
+            <div class="v" id="ax25-kiss-val">{kiss_host_esc}:{kiss_port}</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Power</div>
+            <div class="v" id="ax25-power-val">{power_watts} W</div>
+          </div>
+        </div>
+      </div>
+    </section>"""
+
+    mercury_section_html = f"""    <section id="mercury-section" class="{m_card_cls}" data-transport="mercury" aria-label="Rhizomatica Mercury Network Modem Status">
+      <h2>
+        🪐 Mercury Network Modem
+        <span id="mercury-conn-badge" class="badge {m_conn_cls}">{m_conn_text}</span>
+        <span id="mercury-endpoint-label" class="mono muted" style="font-weight:400;text-transform:none;letter-spacing:0">{m_host_esc}:{m_port}/{m_data_port} (bcast :{m_bcast_port})</span>
+        <span id="mercury-version-label" class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">{m_ver_esc if m_enabled else "—"}</span>
+      </h2>
+      <div class="ultra-bar">
+        <div class="ultra-meta-row">
+          <span id="mercury-state-pill" class="badge badge-rr">STATE: DISCONNECTED</span>
+          <span id="mercury-listen-pill" class="badge badge-rr">LISTEN: OFF</span>
+          <span id="mercury-ptt-pill" class="badge badge-rr">PTT: RX</span>
+          <span id="mercury-busy-pill" class="badge badge-rr">CHANNEL: CLEAR</span>
+          <span id="mercury-call-pill" class="badge badge-mercury">{m_call_esc} · BW{m_bw}</span>
+          <span id="mercury-beacon-pill" class="badge badge-rr">RF BEACON: {m_bmode.upper()}</span>
+          <span id="mercury-winlink-pill" class="badge {m_winlink_cls}">{m_winlink_txt}</span>
+          <div class="ultra-actions">
+            <button type="button" id="mercury-listen-toggle-btn" class="cp-action-btn" {m_btn_dis}>Listen ON</button>
+            <button type="button" id="mercury-beacon-now-btn" class="cp-action-btn" {m_btn_dis}>Beacon Now</button>
+            <button type="button" id="mercury-reconnect-btn" class="cp-action-btn" {m_btn_dis}>Reconnect</button>
+            <button type="button" id="mercury-disconnect-btn" class="btn-secondary" style="padding:6px 12px;font-size:12px" {m_btn_dis}>Disconnect</button>
+            <button type="button" id="mercury-abort-btn" class="ultra-btn-danger" {m_btn_dis}>Abort</button>
+          </div>
+        </div>
+        <div id="mercury-error-banner" class="ultra-error-banner" role="alert"></div>
+        <div class="ultra-metrics-grid">
+          <div class="ultra-metric">
+            <div class="k">Frequency</div>
+            <div class="v" id="mercury-freq" style="font-size:12px">{m_freq_label}</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Remote Peer</div>
+            <div class="v" id="mercury-remote">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Mode / Waveform</div>
+            <div class="v" id="mercury-waveform">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Link SNR</div>
+            <div class="v" id="mercury-snr">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Bitrate</div>
+            <div class="v" id="mercury-bitrate">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">TX Backlog</div>
+            <div class="v" id="mercury-backlog">0 B</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Beacons / Sessions</div>
+            <div class="v" id="mercury-counts">0 / 0</div>
+          </div>
+        </div>
+      </div>
+    </section>"""
+
+    ultra_section_html = f"""    <section id="ultra-section" class="{u_card_cls}" data-transport="ultra" aria-label="ProjectUltra Network Modem Status">
+      <h2>
+        ⚡ ProjectUltra Network Modem
+        <span id="ultra-conn-badge" class="badge {ultra_conn_cls}">{ultra_conn_text}</span>
+        <span id="ultra-endpoint-label" class="mono muted" style="font-weight:400;text-transform:none;letter-spacing:0">{ultra_host_esc}:{ultra_port}/{ultra_data_port}</span>
+        <span id="ultra-version-label" class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">{f"v{ultra_ver_esc}" if ultra_enabled else "—"}</span>
+      </h2>
+      <div class="ultra-bar">
+        <div class="ultra-meta-row">
+          <span id="ultra-state-pill" class="badge badge-rr">STATE: DISCONNECTED</span>
+          <span id="ultra-listen-pill" class="badge badge-rr">LISTEN: OFF</span>
+          <span id="ultra-ptt-pill" class="badge badge-rr">PTT: RX</span>
+          <span id="ultra-busy-pill" class="badge badge-rr">CHANNEL: CLEAR</span>
+          <span id="ultra-call-pill" class="badge badge-i">{ultra_call_esc} · BW{ultra_bw}</span>
+          <div class="ultra-actions">
+            <button type="button" id="ultra-listen-toggle-btn" class="cp-action-btn" {u_btn_dis}>Listen ON</button>
+            <button type="button" id="ultra-reconnect-btn" class="cp-action-btn" {u_btn_dis}>Reconnect</button>
+            <button type="button" id="ultra-disconnect-btn" class="btn-secondary" style="padding:6px 12px;font-size:12px" {u_btn_dis}>Disconnect</button>
+            <button type="button" id="ultra-abort-btn" class="ultra-btn-danger" {u_btn_dis}>Abort</button>
+          </div>
+        </div>
+        <div id="ultra-error-banner" class="ultra-error-banner" role="alert"></div>
+        <div class="ultra-metrics-grid">
+          <div class="ultra-metric">
+            <div class="k">Remote Peer</div>
+            <div class="v" id="ultra-remote">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Waveform / Mode</div>
+            <div class="v" id="ultra-waveform">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Link SNR</div>
+            <div class="v" id="ultra-snr">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">PHY Bitrate</div>
+            <div class="v" id="ultra-bitrate">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">TX Backlog</div>
+            <div class="v" id="ultra-backlog">0 B</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Ultra Sessions</div>
+            <div class="v" id="ultra-sessions">0</div>
+          </div>
+        </div>
+      </div>
+    </section>"""
+
+    ardop_section_html = f"""    <section id="ardop-section" class="{a_card_cls}" data-transport="ardop" aria-label="ARDOP Network Modem Status">
+      <h2>
+        📶 ARDOP Network Modem (ardopcf)
+        <span id="ardop-conn-badge" class="badge {a_conn_cls}">{a_conn_text}</span>
+        <span id="ardop-endpoint-label" class="mono muted" style="font-weight:400;text-transform:none;letter-spacing:0">{a_host_esc}:{a_port}/{a_data_port}</span>
+        <span id="ardop-version-label" class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">{a_ver_esc if a_enabled else "—"}</span>
+      </h2>
+      <div class="ultra-bar">
+        <div class="ultra-meta-row">
+          <span id="ardop-state-pill" class="badge badge-rr">STATE: DISC</span>
+          <span id="ardop-listen-pill" class="badge badge-rr">LISTEN: OFF</span>
+          <span id="ardop-ptt-pill" class="badge badge-rr">PTT: RX</span>
+          <span id="ardop-busy-pill" class="badge badge-rr">CHANNEL: CLEAR</span>
+          <span id="ardop-call-pill" class="badge badge-ardop">{a_call_esc} · {a_bw}</span>
+          <span id="ardop-cwid-pill" class="badge badge-rr">CWID: {a_cwid}</span>
+          <span id="ardop-winlink-pill" class="badge {a_winlink_cls}">{a_winlink_txt}</span>
+          <div class="ultra-actions">
+            <button type="button" id="ardop-listen-toggle-btn" class="cp-action-btn" {a_btn_dis}>Listen ON</button>
+            <button type="button" id="ardop-sendid-btn" class="cp-action-btn" {a_btn_dis}>Send ID Now</button>
+            <button type="button" id="ardop-reconnect-btn" class="cp-action-btn" {a_btn_dis}>Reconnect</button>
+            <button type="button" id="ardop-disconnect-btn" class="btn-secondary" style="padding:6px 12px;font-size:12px" {a_btn_dis}>Disconnect</button>
+            <button type="button" id="ardop-abort-btn" class="ultra-btn-danger" {a_btn_dis}>Abort</button>
+          </div>
+        </div>
+        <div id="ardop-error-banner" class="ultra-error-banner" role="alert"></div>
+        <div class="ultra-metrics-grid">
+          <div class="ultra-metric">
+            <div class="k">Frequency</div>
+            <div class="v" id="ardop-freq" style="font-size:12px">{a_freq_label}</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Remote Peer</div>
+            <div class="v" id="ardop-remote">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Grid Square</div>
+            <div class="v" id="ardop-grid">{a_grid_esc}</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Input Peaks</div>
+            <div class="v" id="ardop-peaks">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">TX Backlog</div>
+            <div class="v" id="ardop-backlog">0 B</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">Last Status</div>
+            <div class="v" id="ardop-last-status" style="font-size:12px">—</div>
+          </div>
+          <div class="ultra-metric">
+            <div class="k">SENDID / Sessions</div>
+            <div class="v" id="ardop-counts">0 / 0</div>
+          </div>
+        </div>
+      </div>
+    </section>"""
+
+    active_sections_html = "\n".join(
+        html_part
+        for is_on, html_part in (
+            (kiss_enabled, ax25_section_html),
+            (m_enabled, mercury_section_html),
+            (ultra_enabled, ultra_section_html),
+            (a_enabled, ardop_section_html),
+        )
+        if is_on
+    )
+    inactive_sections_html = "\n".join(
+        html_part
+        for is_on, html_part in (
+            (kiss_enabled, ax25_section_html),
+            (m_enabled, mercury_section_html),
+            (ultra_enabled, ultra_section_html),
+            (a_enabled, ardop_section_html),
+        )
+        if not is_on
+    )
+
+    ax25_ov_detail = f"{freq_mhz:.4f} MHz · PKT{baud_rate} · {kiss_host_esc}:{kiss_port}" if kiss_enabled else "Disabled — not listening"
+    m_ov_detail = (
+        f"{m_dial_hz / 1_000_000:.4f} MHz USB · BW{m_bw}"
+        if (m_enabled and m_dial_hz)
+        else (f"BW{m_bw} · {m_host_esc}:{m_port}" if m_enabled else "Disabled — not listening")
+    )
+    u_ov_detail = f"BW{ultra_bw} · {ultra_host_esc}:{ultra_port}" if ultra_enabled else "Disabled — not listening"
+    a_ov_detail = (
+        f"{a_dial_hz / 1_000_000:.4f} MHz USB · {a_bw}"
+        if (a_enabled and a_dial_hz)
+        else (f"{a_bw} · {a_host_esc}:{a_port}" if a_enabled else "Disabled — not listening")
+    )
+    initial_gateway_state = {
+        "kiss_enabled": bool(kiss_enabled),
+        "kiss_connected": bool(kiss_connected),
+        "kiss_host": str(kiss_host),
+        "kiss_port": int(kiss_port),
+        "frequency_hz": int(frequency_hz),
+        "baud_rate": int(baud_rate),
+        "grid_square": str(grid_square),
+        "power_watts": int(power_watts),
+        "beacon_enabled": bool(beacon_enabled),
+        "beacon_interval_secs": int(beacon_interval_secs),
+        "channel_report_enabled": bool(channel_report_enabled),
+    }
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1876,6 +2265,7 @@ def _render_dashboard(
         "&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
   <style>
     :root {{
+      color-scheme: dark;
       --bg: #0d1117;
       --surface: #161b22;
       --surface2: #21262d;
@@ -2373,6 +2763,156 @@ def _render_dashboard(
       cursor: pointer;
     }}
     .btn-primary:hover {{ background: #2ea043; }}
+
+    /* Active vs. Disabled Transport Clarity */
+    .transport-overview-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      padding: 16px 20px;
+    }}
+    .ov-card {{
+      background: rgba(13, 17, 23, 0.65);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: border-color 0.2s, opacity 0.2s;
+    }}
+    .ov-card.ov-live {{
+      border-color: rgba(63, 185, 80, 0.5);
+      border-left: 4px solid var(--green);
+      background: rgba(63, 185, 80, 0.06);
+    }}
+    .ov-card.ov-warn {{
+      border-color: rgba(248, 81, 73, 0.5);
+      border-left: 4px solid var(--red);
+      background: rgba(248, 81, 73, 0.06);
+    }}
+    .ov-card.ov-off {{
+      border-style: dashed;
+      opacity: 0.68;
+    }}
+    .ov-card-head {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }}
+    .ov-card-title {{
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+    }}
+    .ov-card-detail {{
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.4;
+    }}
+    .ov-card-foot {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 2px;
+    }}
+    .ov-config-btn {{
+      background: transparent;
+      color: var(--accent);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+    }}
+    .ov-config-btn:hover {{
+      border-color: var(--accent);
+      background: rgba(88, 166, 255, 0.12);
+    }}
+    section.transport-live {{
+      border-left: 4px solid var(--green);
+    }}
+    section.transport-warn {{
+      border-left: 4px solid var(--red);
+    }}
+    section.transport-disabled {{
+      border-style: dashed;
+      opacity: 0.8;
+    }}
+    button:disabled {{
+      opacity: 0.42;
+      cursor: not-allowed;
+      pointer-events: none;
+    }}
+    details#inactive-transports-details {{
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 20px;
+      overflow: hidden;
+    }}
+    details#inactive-transports-details > summary {{
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 14px 20px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }}
+    details#inactive-transports-details > summary::-webkit-details-marker {{
+      display: none;
+    }}
+    details#inactive-transports-details > summary::before {{
+      content: "▾";
+      display: inline-block;
+      font-size: 13px;
+      line-height: 1;
+      transform: rotate(-90deg);
+    }}
+    details#inactive-transports-details[open] > summary::before {{
+      transform: rotate(0deg);
+    }}
+    details#inactive-transports-details > summary:hover {{
+      color: var(--text);
+      background: var(--surface2);
+    }}
+    details#inactive-transports-details > summary:focus-visible {{
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }}
+    @media (prefers-reduced-motion: no-preference) {{
+      details#inactive-transports-details > summary::before {{
+        transition: transform 0.2s ease;
+      }}
+    }}
+    .inactive-transports-list {{
+      padding: 16px 20px 4px;
+      border-top: 1px solid var(--border);
+    }}
+    .channels-footnote {{
+      padding: 10px 20px;
+      font-size: 12px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+    }}
+    @media (forced-colors: active) {{
+      .ov-card.ov-live,
+      section.transport-live {{
+        border: 2px solid Highlight;
+      }}
+      .ov-card.ov-off,
+      section.transport-disabled {{
+        border: 1px dashed GrayText;
+      }}
+    }}
   </style>
 </head>
 <body>
@@ -2380,12 +2920,12 @@ def _render_dashboard(
     <div class="logo">📡</div>
     <div>
       <h1>{call_escaped} — Winlink RMS Gateway</h1>
-      <p id="header-sub">{freq_mhz:.4f} MHz · 1200 baud Packet · {grid_escaped}</p>
+      <p id="header-sub">{header_sub_text}</p>
     </div>
     <div class="header-controls">
-      <label class="beacon-toggle" for="beacon-enabled-toggle" title="Check or uncheck to start or stop RF station ID beacons">
+      <label class="beacon-toggle" for="beacon-enabled-toggle" title="Check or uncheck to start or stop VHF AX.25 RF station ID beacons">
         <input type="checkbox" id="beacon-enabled-toggle" {beacon_checked}>
-        <span>RF Beacons</span>
+        <span>AX.25 RF ID</span>
         <span id="beacon-status-pill" class="badge {pill_cls}">{pill_text}</span>
       </label>
       <button type="button" id="open-control-panel-btn" class="btn-control-panel" aria-haspopup="dialog" aria-controls="control-panel-modal">
@@ -2398,14 +2938,14 @@ def _render_dashboard(
   <main>
     <div class="stat-grid">
       <div class="stat-card">
+        <div class="label">Running Transports</div>
+        <div class="value" id="stat-active-transports">{active_transports_count}</div>
+        <div class="sub" id="stat-active-transports-sub">{active_transports_sub}</div>
+      </div>
+      <div class="stat-card">
         <div class="label">Active Sessions</div>
         <div class="value" id="active-count">{active_count}</div>
         <div class="sub">concurrent connections</div>
-      </div>
-      <div class="stat-card">
-        <div class="label">Frequency</div>
-        <div class="value" id="stat-freq-mhz">{freq_mhz:.3f}</div>
-        <div class="sub">MHz · PKT1200</div>
       </div>
       <div class="stat-card">
         <div class="label">Grid Square</div>
@@ -2419,162 +2959,72 @@ def _render_dashboard(
       </div>
     </div>
 
-    <section id="ultra-section" aria-label="ProjectUltra Network Modem Status">
-      <h2>
-        ⚡ ProjectUltra Network Modem
-        <span id="ultra-conn-badge" class="badge {ultra_conn_cls}">{ultra_conn_text}</span>
-        <span id="ultra-endpoint-label" class="mono muted" style="font-weight:400;text-transform:none;letter-spacing:0">{ultra_host_esc}:{ultra_port}/{ultra_data_port}</span>
-        <span id="ultra-version-label" class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">v{ultra_ver_esc}</span>
+    <section id="transport-overview-section" aria-labelledby="transport-overview-heading">
+      <h2 id="transport-overview-heading">
+        🧭 Gateway Transports Overview
+        <span class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">Active transports expand below · disabled transports are collapsed</span>
       </h2>
-      <div class="ultra-bar">
-        <div class="ultra-meta-row">
-          <span id="ultra-state-pill" class="badge badge-rr">STATE: DISCONNECTED</span>
-          <span id="ultra-listen-pill" class="badge badge-rr">LISTEN: OFF</span>
-          <span id="ultra-ptt-pill" class="badge badge-rr">PTT: RX</span>
-          <span id="ultra-busy-pill" class="badge badge-rr">CHANNEL: CLEAR</span>
-          <span id="ultra-call-pill" class="badge badge-i">{ultra_call_esc} · BW{ultra_bw}</span>
-          <div class="ultra-actions">
-            <button type="button" id="ultra-listen-toggle-btn" class="cp-action-btn">Listen ON</button>
-            <button type="button" id="ultra-reconnect-btn" class="cp-action-btn">Reconnect</button>
-            <button type="button" id="ultra-disconnect-btn" class="btn-secondary" style="padding:6px 12px;font-size:12px">Disconnect</button>
-            <button type="button" id="ultra-abort-btn" class="ultra-btn-danger">Abort</button>
+      <div class="transport-overview-grid">
+        <div id="ov-card-ax25" class="ov-card {ax25_ov_cls}">
+          <div class="ov-card-head">
+            <span class="ov-card-title">📻 Direwolf AX.25</span>
+            <span id="ov-badge-ax25" class="badge {ax25_ov_badge}">{ax25_ov_txt}</span>
+          </div>
+          <div id="ov-detail-ax25" class="ov-card-detail">{ax25_ov_detail}</div>
+          <div class="ov-card-foot">
+            <span id="ov-meta-ax25" class="mono muted" style="font-size:11px">{ax25_winlink_txt}</span>
+            <button type="button" class="ov-config-btn" data-open-cp="ax25">Configure</button>
           </div>
         </div>
-        <div id="ultra-error-banner" class="ultra-error-banner" role="alert"></div>
-        <div class="ultra-metrics-grid">
-          <div class="ultra-metric">
-            <div class="k">Remote Peer</div>
-            <div class="v" id="ultra-remote">—</div>
+        <div id="ov-card-mercury" class="ov-card {m_ov_cls}">
+          <div class="ov-card-head">
+            <span class="ov-card-title">🪐 Mercury</span>
+            <span id="ov-badge-mercury" class="badge {m_ov_badge}">{m_ov_txt}</span>
           </div>
-          <div class="ultra-metric">
-            <div class="k">Waveform / Mode</div>
-            <div class="v" id="ultra-waveform">—</div>
+          <div id="ov-detail-mercury" class="ov-card-detail">{m_ov_detail}</div>
+          <div class="ov-card-foot">
+            <span id="ov-meta-mercury" class="mono muted" style="font-size:11px">{m_winlink_txt}</span>
+            <button type="button" class="ov-config-btn" data-open-cp="mercury">Configure</button>
           </div>
-          <div class="ultra-metric">
-            <div class="k">Link SNR</div>
-            <div class="v" id="ultra-snr">—</div>
+        </div>
+        <div id="ov-card-ultra" class="ov-card {u_ov_cls}">
+          <div class="ov-card-head">
+            <span class="ov-card-title">⚡ ProjectUltra</span>
+            <span id="ov-badge-ultra" class="badge {u_ov_badge}">{u_ov_txt}</span>
           </div>
-          <div class="ultra-metric">
-            <div class="k">PHY Bitrate</div>
-            <div class="v" id="ultra-bitrate">—</div>
+          <div id="ov-detail-ultra" class="ov-card-detail">{u_ov_detail}</div>
+          <div class="ov-card-foot">
+            <span id="ov-meta-ultra" class="mono muted" style="font-size:11px">HF/VHF ARQ</span>
+            <button type="button" class="ov-config-btn" data-open-cp="ultra">Configure</button>
           </div>
-          <div class="ultra-metric">
-            <div class="k">TX Backlog</div>
-            <div class="v" id="ultra-backlog">0 B</div>
+        </div>
+        <div id="ov-card-ardop" class="ov-card {a_ov_cls}">
+          <div class="ov-card-head">
+            <span class="ov-card-title">📶 ARDOP</span>
+            <span id="ov-badge-ardop" class="badge {a_ov_badge}">{a_ov_txt}</span>
           </div>
-          <div class="ultra-metric">
-            <div class="k">Ultra Sessions</div>
-            <div class="v" id="ultra-sessions">0</div>
+          <div id="ov-detail-ardop" class="ov-card-detail">{a_ov_detail}</div>
+          <div class="ov-card-foot">
+            <span id="ov-meta-ardop" class="mono muted" style="font-size:11px">{a_winlink_txt}</span>
+            <button type="button" class="ov-config-btn" data-open-cp="ardop">Configure</button>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="mercury-section" aria-label="Rhizomatica Mercury Network Modem Status">
-      <h2>
-        🪐 Mercury Network Modem
-        <span id="mercury-conn-badge" class="badge {m_conn_cls}">{m_conn_text}</span>
-        <span id="mercury-endpoint-label" class="mono muted" style="font-weight:400;text-transform:none;letter-spacing:0">{m_host_esc}:{m_port}/{m_data_port} (bcast :{m_bcast_port})</span>
-        <span id="mercury-version-label" class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">{m_ver_esc}</span>
-      </h2>
-      <div class="ultra-bar">
-        <div class="ultra-meta-row">
-          <span id="mercury-state-pill" class="badge badge-rr">STATE: DISCONNECTED</span>
-          <span id="mercury-listen-pill" class="badge badge-rr">LISTEN: OFF</span>
-          <span id="mercury-ptt-pill" class="badge badge-rr">PTT: RX</span>
-          <span id="mercury-busy-pill" class="badge badge-rr">CHANNEL: CLEAR</span>
-          <span id="mercury-call-pill" class="badge badge-mercury">{m_call_esc} · BW{m_bw}</span>
-          <span id="mercury-beacon-pill" class="badge badge-rr">RF BEACON: {m_bmode.upper()}</span>
-          <div class="ultra-actions">
-            <button type="button" id="mercury-listen-toggle-btn" class="cp-action-btn">Listen ON</button>
-            <button type="button" id="mercury-beacon-now-btn" class="cp-action-btn">Beacon Now</button>
-            <button type="button" id="mercury-reconnect-btn" class="cp-action-btn">Reconnect</button>
-            <button type="button" id="mercury-disconnect-btn" class="btn-secondary" style="padding:6px 12px;font-size:12px">Disconnect</button>
-            <button type="button" id="mercury-abort-btn" class="ultra-btn-danger">Abort</button>
-          </div>
-        </div>
-        <div id="mercury-error-banner" class="ultra-error-banner" role="alert"></div>
-        <div class="ultra-metrics-grid">
-          <div class="ultra-metric">
-            <div class="k">Remote Peer</div>
-            <div class="v" id="mercury-remote">—</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">Mode / Waveform</div>
-            <div class="v" id="mercury-waveform">—</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">Link SNR</div>
-            <div class="v" id="mercury-snr">—</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">Bitrate</div>
-            <div class="v" id="mercury-bitrate">—</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">TX Backlog</div>
-            <div class="v" id="mercury-backlog">0 B</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">Beacons / Sessions</div>
-            <div class="v" id="mercury-counts">0 / 0</div>
-          </div>
-        </div>
-      </div>
+    <div id="active-transports-container">
+{active_sections_html}
+    </div>
+    <section id="active-transports-empty" {active_empty_hidden_attr}>
+      <div class="empty">No transports are currently enabled. Open <strong>Control Panel</strong> to enable a transport.</div>
     </section>
 
-    <section id="ardop-section" aria-label="ARDOP Network Modem Status">
-      <h2>
-        📶 ARDOP Network Modem (ardopcf)
-        <span id="ardop-conn-badge" class="badge {a_conn_cls}">{a_conn_text}</span>
-        <span id="ardop-endpoint-label" class="mono muted" style="font-weight:400;text-transform:none;letter-spacing:0">{a_host_esc}:{a_port}/{a_data_port}</span>
-        <span id="ardop-version-label" class="mono muted" style="margin-left:auto;font-size:11px;font-weight:400;text-transform:none;letter-spacing:0">{a_ver_esc}</span>
-      </h2>
-      <div class="ultra-bar">
-        <div class="ultra-meta-row">
-          <span id="ardop-state-pill" class="badge badge-rr">STATE: DISC</span>
-          <span id="ardop-listen-pill" class="badge badge-rr">LISTEN: OFF</span>
-          <span id="ardop-ptt-pill" class="badge badge-rr">PTT: RX</span>
-          <span id="ardop-busy-pill" class="badge badge-rr">CHANNEL: CLEAR</span>
-          <span id="ardop-call-pill" class="badge badge-ardop">{a_call_esc} · {a_bw}</span>
-          <span id="ardop-cwid-pill" class="badge badge-rr">CWID: {a_cwid}</span>
-          <div class="ultra-actions">
-            <button type="button" id="ardop-listen-toggle-btn" class="cp-action-btn">Listen ON</button>
-            <button type="button" id="ardop-sendid-btn" class="cp-action-btn">Send ID Now</button>
-            <button type="button" id="ardop-reconnect-btn" class="cp-action-btn">Reconnect</button>
-            <button type="button" id="ardop-disconnect-btn" class="btn-secondary" style="padding:6px 12px;font-size:12px">Disconnect</button>
-            <button type="button" id="ardop-abort-btn" class="ultra-btn-danger">Abort</button>
-          </div>
-        </div>
-        <div id="ardop-error-banner" class="ultra-error-banner" role="alert"></div>
-        <div class="ultra-metrics-grid">
-          <div class="ultra-metric">
-            <div class="k">Remote Peer</div>
-            <div class="v" id="ardop-remote">—</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">Grid Square</div>
-            <div class="v" id="ardop-grid">{a_grid_esc}</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">Input Peaks</div>
-            <div class="v" id="ardop-peaks">—</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">TX Backlog</div>
-            <div class="v" id="ardop-backlog">0 B</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">Last Status</div>
-            <div class="v" id="ardop-last-status" style="font-size:12px">—</div>
-          </div>
-          <div class="ultra-metric">
-            <div class="k">SENDID / Sessions</div>
-            <div class="v" id="ardop-counts">0 / 0</div>
-          </div>
-        </div>
+    <details id="inactive-transports-details" {inactive_hidden_attr}>
+      <summary id="inactive-transports-summary">{inactive_summary_text}</summary>
+      <div id="inactive-transports-list" class="inactive-transports-list">
+{inactive_sections_html}
       </div>
-    </section>
+    </details>
 
     <section id="channels-section" aria-labelledby="channels-heading">
       <h2 id="channels-heading">
@@ -2588,7 +3038,7 @@ def _render_dashboard(
             <tr>
               <th scope="col">Transport</th>
               <th scope="col">Callsign</th>
-              <th scope="col">Center Freq</th>
+              <th scope="col">Frequency</th>
               <th scope="col">Mode / Service</th>
               <th scope="col">Status</th>
               <th scope="col">Action</th>
@@ -2599,6 +3049,7 @@ def _render_dashboard(
           </tbody>
         </table>
       </div>
+      <div id="channels-footnote" class="channels-footnote" hidden></div>
     </section>
 
     <section>
@@ -2659,7 +3110,7 @@ def _render_dashboard(
       <h2>
         📻 Frame Log
         <span class="count-badge" id="frame-count-badge">{frame_count}</span>
-        <span id="frame-updated" style="margin-left:auto;font-size:11px;font-weight:400;color:var(--muted);font-transform:none;letter-spacing:0"></span>
+        <span id="frame-updated" style="margin-left:auto;font-size:11px;font-weight:400;color:var(--muted);text-transform:none;letter-spacing:0"></span>
       </h2>
       <div style="overflow-x:auto">
         <table id="frame-table">
@@ -3190,9 +3641,230 @@ def _render_dashboard(
     const cpArdopChanReport = document.getElementById('cp-ardop-channel-report');
     const cpArdopBeaconEnabled = document.getElementById('cp-ardop-beacon-enabled');
 
-    let latestUltraStatus = null;
-    let latestMercuryStatus = null;
-    let latestArdopStatus = null;
+    let latestGatewayState = {_safe_inline_json(initial_gateway_state)};
+    let latestUltraStatus = {_safe_inline_json(u)};
+    let latestMercuryStatus = {_safe_inline_json(m)};
+    let latestArdopStatus = {_safe_inline_json(a)};
+    let lastLayoutSignature = '';
+
+    function setSectionButtonsDisabled(sectionEl, disabled) {{
+      if (!sectionEl) return;
+      sectionEl.querySelectorAll('.ultra-actions button').forEach((btn) => {{
+        btn.disabled = Boolean(disabled);
+      }});
+    }}
+
+    function fmtHfFreqPair(centerHz, dialHz) {{
+      if (!centerHz) return '—';
+      const ctr = (centerHz / 1000000).toFixed(4);
+      const d = dialHz || (centerHz >= 1500 ? centerHz - 1500 : 0);
+      return d ? `${{(d / 1000000).toFixed(4)}} MHz USB (${{ctr}} ctr)` : `${{ctr}} MHz`;
+    }}
+
+    function updateOverviewCard(key, enabled, connected, detailText, metaText) {{
+      const card = document.getElementById(`ov-card-${{key}}`);
+      const badge = document.getElementById(`ov-badge-${{key}}`);
+      const detail = document.getElementById(`ov-detail-${{key}}`);
+      const meta = document.getElementById(`ov-meta-${{key}}`);
+      if (card) {{
+        card.className = `ov-card ${{!enabled ? 'ov-off' : connected ? 'ov-live' : 'ov-warn'}}`;
+      }}
+      if (badge) {{
+        if (!enabled) {{
+          badge.className = 'badge badge-closed';
+          badge.textContent = '○ OFF';
+        }} else if (connected) {{
+          badge.className = 'badge badge-active';
+          badge.textContent = '● LIVE';
+        }} else {{
+          badge.className = 'badge badge-dm';
+          badge.textContent = '▲ RECONNECTING';
+        }}
+      }}
+      if (detail) detail.textContent = detailText;
+      if (meta && metaText !== undefined) meta.textContent = metaText;
+    }}
+
+    function renderAx25Card() {{
+      const g = latestGatewayState;
+      const connBadge = document.getElementById('ax25-conn-badge');
+      const epLabel = document.getElementById('ax25-endpoint-label');
+      const freqHdr = document.getElementById('ax25-freq-header');
+      const callPill = document.getElementById('ax25-call-pill');
+      const beaconPill = document.getElementById('ax25-beacon-pill');
+      const winlinkPill = document.getElementById('ax25-winlink-pill');
+      const freqVal = document.getElementById('ax25-freq-val');
+      const baudVal = document.getElementById('ax25-baud-val');
+      const kissVal = document.getElementById('ax25-kiss-val');
+      const pwrVal = document.getElementById('ax25-power-val');
+      const mhz = ((g.frequency_hz || 0) / 1000000).toFixed(4);
+      const mins = Math.max(1, Math.round((g.beacon_interval_secs || 540) / 60));
+
+      if (connBadge) {{
+        if (!g.kiss_enabled) {{ connBadge.className = 'badge badge-closed'; connBadge.textContent = 'DISABLED'; }}
+        else if (g.kiss_connected) {{ connBadge.className = 'badge badge-active'; connBadge.textContent = 'CONNECTED'; }}
+        else {{ connBadge.className = 'badge badge-dm'; connBadge.textContent = 'DISCONNECTED'; }}
+      }}
+      if (epLabel) epLabel.textContent = `${{g.kiss_host}}:${{g.kiss_port}}`;
+      if (freqHdr) freqHdr.textContent = `${{mhz}} MHz · ${{g.baud_rate || 1200}} bd`;
+      if (callPill) callPill.textContent = `${{{_safe_inline_json(callsign.upper())}}} · PKT${{g.baud_rate || 1200}}`;
+      if (beaconPill) {{
+        beaconPill.textContent = g.beacon_enabled ? `RF ID: ON · ${{mins}}m` : 'RF ID: OFF';
+        beaconPill.className = `badge ${{g.beacon_enabled ? 'badge-ui' : 'badge-rr'}}`;
+      }}
+      if (winlinkPill) {{
+        winlinkPill.textContent = g.channel_report_enabled ? 'WINLINK: ON' : 'WINLINK: OFF';
+        winlinkPill.className = `badge ${{g.channel_report_enabled ? 'badge-sabm' : 'badge-rr'}}`;
+      }}
+      if (freqVal) freqVal.textContent = `${{mhz}} MHz`;
+      if (baudVal) baudVal.textContent = `AFSK ${{g.baud_rate || 1200}} bd`;
+      if (kissVal) kissVal.textContent = `${{g.kiss_host}}:${{g.kiss_port}}`;
+      if (pwrVal) pwrVal.textContent = `${{g.power_watts || 10}} W`;
+    }}
+
+    function syncTransportLayout() {{
+      renderAx25Card();
+      const g = latestGatewayState;
+      const m = latestMercuryStatus || {{}};
+      const u = latestUltraStatus || {{}};
+      const a = latestArdopStatus || {{}};
+
+      const ax25On = Boolean(g.kiss_enabled);
+      const ax25Conn = Boolean(ax25On && g.kiss_connected);
+      const mOn = Boolean(m.enabled);
+      const mConn = Boolean(mOn && m.connected);
+      const uOn = Boolean(u.enabled);
+      const uConn = Boolean(uOn && u.connected);
+      const aOn = Boolean(a.enabled);
+      const aConn = Boolean(aOn && a.connected);
+
+      const ax25Mhz = ((g.frequency_hz || 0) / 1000000).toFixed(4);
+      const mDialHz = m.dial_frequency_hz || (m.frequency_hz >= 1500 ? m.frequency_hz - 1500 : 0);
+      const aDialHz = a.frequency_hz >= 1500 ? a.frequency_hz - 1500 : 0;
+
+      updateOverviewCard(
+        'ax25',
+        ax25On,
+        ax25Conn,
+        ax25On ? `${{ax25Mhz}} MHz · PKT${{g.baud_rate || 1200}} · ${{g.kiss_host}}:${{g.kiss_port}}` : 'Disabled — not listening',
+        g.channel_report_enabled ? 'WINLINK: ON' : 'WINLINK: OFF',
+      );
+      updateOverviewCard(
+        'mercury',
+        mOn,
+        mConn,
+        mOn
+          ? (mDialHz ? `${{(mDialHz / 1000000).toFixed(4)}} MHz USB · BW${{m.bandwidth_hz || 2300}}` : `BW${{m.bandwidth_hz || 2300}} · ${{m.host}}:${{m.port}}`)
+          : 'Disabled — not listening',
+        m.channel_report_enabled ? `WINLINK: ${{m.service_code || 'MERCURY'}}` : 'WINLINK: OFF',
+      );
+      updateOverviewCard(
+        'ultra',
+        uOn,
+        uConn,
+        uOn ? `BW${{u.bandwidth_hz || 2300}} · ${{u.host}}:${{u.port}}` : 'Disabled — not listening',
+        'HF/VHF ARQ',
+      );
+      updateOverviewCard(
+        'ardop',
+        aOn,
+        aConn,
+        aOn
+          ? (aDialHz ? `${{(aDialHz / 1000000).toFixed(4)}} MHz USB · ${{a.arq_bw || '2000MAX'}}` : `${{a.arq_bw || '2000MAX'}} · ${{a.host}}:${{a.port}}`)
+          : 'Disabled — not listening',
+        a.channel_report_enabled ? `WINLINK: ${{a.service_code || 'PUBLIC'}}` : 'WINLINK: OFF',
+      );
+
+      const items = [
+        {{ id: 'ax25-section', label: 'AX.25', on: ax25On, conn: ax25Conn }},
+        {{ id: 'mercury-section', label: 'Mercury', on: mOn, conn: mConn }},
+        {{ id: 'ultra-section', label: 'ProjectUltra', on: uOn, conn: uConn }},
+        {{ id: 'ardop-section', label: 'ARDOP', on: aOn, conn: aConn }},
+      ];
+
+      const layoutSig = items.map(it => `${{it.id}}:${{it.on ? 1 : 0}}:${{it.conn ? 1 : 0}}`).join('|');
+      const activeNames = [];
+      const inactiveNames = [];
+      items.forEach((it) => {{
+        if (it.on) activeNames.push(it.label);
+        else inactiveNames.push(it.label);
+      }});
+
+      if (layoutSig !== lastLayoutSignature) {{
+        lastLayoutSignature = layoutSig;
+        const activeBox = document.getElementById('active-transports-container');
+        const inactiveDetails = document.getElementById('inactive-transports-details');
+        const inactiveList = document.getElementById('inactive-transports-list');
+        const inactiveSummary = document.getElementById('inactive-transports-summary');
+        const emptyBox = document.getElementById('active-transports-empty');
+
+        items.forEach((it) => {{
+          const sec = document.getElementById(it.id);
+          if (!sec) return;
+          sec.className = `transport-section ${{!it.on ? 'transport-disabled' : it.conn ? 'transport-live' : 'transport-warn'}}`;
+          setSectionButtonsDisabled(sec, !it.on);
+          const targetParent = it.on ? activeBox : inactiveList;
+          if (targetParent && sec.parentElement !== targetParent) {{
+            targetParent.appendChild(sec);
+          }}
+        }});
+
+        if (emptyBox) emptyBox.hidden = activeNames.length > 0;
+        if (inactiveDetails) inactiveDetails.hidden = inactiveNames.length === 0;
+        if (inactiveSummary) {{
+          inactiveSummary.textContent = inactiveNames.length
+            ? `Disabled Transports (${{inactiveNames.length}}): ${{inactiveNames.join(', ')}}`
+            : 'Disabled Transports (0)';
+        }}
+      }}
+
+      const statVal = document.getElementById('stat-active-transports');
+      const statSub = document.getElementById('stat-active-transports-sub');
+      if (statVal) statVal.textContent = `${{activeNames.length}} / 4`;
+      if (statSub) statSub.textContent = activeNames.length ? activeNames.join(' · ') : 'All transports disabled';
+
+      const hdrParts = [];
+      if (ax25On) hdrParts.push(`AX.25 ${{ax25Mhz}} MHz (${{g.baud_rate || 1200}} bd)`);
+      if (mOn) hdrParts.push(`Mercury ${{mDialHz ? `${{(mDialHz / 1000000).toFixed(4)}} MHz USB` : `BW${{m.bandwidth_hz || 2300}}`}}`);
+      if (uOn) hdrParts.push(`ProjectUltra BW${{u.bandwidth_hz || 2300}}`);
+      if (aOn) hdrParts.push(`ARDOP ${{aDialHz ? `${{(aDialHz / 1000000).toFixed(4)}} MHz USB` : (a.arq_bw || '2000MAX')}}`);
+      const subEl = document.getElementById('header-sub');
+      if (subEl) {{
+        subEl.textContent = hdrParts.length
+          ? `${{hdrParts.join(' · ')}} · ${{g.grid_square || ''}}`
+          : `No active transports · ${{g.grid_square || ''}}`;
+      }}
+    }}
+
+    document.getElementById('ax25-send-id-btn')?.addEventListener('click', async () => {{
+      try {{
+        await fetchWithTimeout('/api/beacon/send', {{ method: 'POST' }});
+        refreshGwEvents();
+      }} catch (e) {{ /* skip transient */ }}
+    }});
+
+    document.querySelectorAll('.ov-config-btn').forEach((btn) => {{
+      btn.addEventListener('click', async () => {{
+        clearFeedback();
+        try {{
+          const resp = await fetchWithTimeout('/api/settings');
+          if (resp.ok) applySettingsToUI(await resp.json());
+        }} catch (e) {{ /* use current values */ }}
+        modal.showModal();
+        const targetKey = btn.dataset.openCp;
+        const focusMap = {{
+          ax25: 'cp-beacon-enabled',
+          mercury: 'cp-mercury-enabled',
+          ultra: 'cp-ultra-enabled',
+          ardop: 'cp-ardop-enabled',
+        }};
+        const focusEl = document.getElementById(focusMap[targetKey] || 'cp-beacon-enabled');
+        if (focusEl) {{
+          focusEl.scrollIntoView({{ block: 'center' }});
+          focusEl.focus();
+        }}
+      }});
+    }});
 
     function applyUltraToForm(u) {{
       if (!u) return;
@@ -3236,7 +3908,7 @@ def _render_dashboard(
         }}
       }}
       if (epLabel) epLabel.textContent = `${{u.host}}:${{u.port}}/${{u.data_port}}`;
-      if (verLabel) verLabel.textContent = u.tnc_version ? `v${{u.tnc_version}}` : 'v—';
+      if (verLabel) verLabel.textContent = (u.enabled && u.tnc_version) ? `v${{u.tnc_version}}` : '—';
       if (statePill) {{
         const st = t.state || 'DISCONNECTED';
         statePill.textContent = `STATE: ${{st}}`;
@@ -3285,6 +3957,7 @@ def _render_dashboard(
       if (backlogEl) backlogEl.textContent = fmtBytes(t.tx_backlog_bytes || 0);
       const sessEl = document.getElementById('ultra-sessions');
       if (sessEl) sessEl.textContent = String(c.sessions_total || 0);
+      syncTransportLayout();
     }}
 
     async function refreshUltraStatus() {{
@@ -3375,7 +4048,7 @@ def _render_dashboard(
         else {{ connBadge.className = 'badge badge-dm'; connBadge.textContent = 'DISCONNECTED'; }}
       }}
       if (epLabel) epLabel.textContent = `${{m.host}}:${{m.port}}/${{m.data_port}} (bcast :${{m.bcast_port}})`;
-      if (verLabel) verLabel.textContent = m.tnc_version || '—';
+      if (verLabel) verLabel.textContent = (m.enabled && m.tnc_version) ? m.tnc_version : '—';
       if (statePill) {{
         const st = t.state || 'DISCONNECTED';
         statePill.textContent = `STATE: ${{st}}`;
@@ -3417,6 +4090,14 @@ def _render_dashboard(
       if (backlogEl) backlogEl.textContent = fmtBytes(t.tx_backlog_bytes || 0);
       const cntEl = document.getElementById('mercury-counts');
       if (cntEl) cntEl.textContent = `${{c.beacons_tx_total || 0}} / ${{c.sessions_total || 0}}`;
+      const freqEl = document.getElementById('mercury-freq');
+      if (freqEl) freqEl.textContent = fmtHfFreqPair(m.frequency_hz, m.dial_frequency_hz);
+      const wlPill = document.getElementById('mercury-winlink-pill');
+      if (wlPill) {{
+        wlPill.textContent = m.channel_report_enabled ? `WINLINK: ${{m.service_code || 'MERCURY'}}` : 'WINLINK: OFF';
+        wlPill.className = `badge ${{m.channel_report_enabled ? 'badge-sabm' : 'badge-rr'}}`;
+      }}
+      syncTransportLayout();
     }}
 
     async function refreshMercuryStatus() {{
@@ -3504,7 +4185,7 @@ def _render_dashboard(
         else {{ connBadge.className = 'badge badge-dm'; connBadge.textContent = 'DISCONNECTED'; }}
       }}
       if (epLabel) epLabel.textContent = `${{a.host}}:${{a.port}}/${{a.data_port}}`;
-      if (verLabel) verLabel.textContent = a.tnc_version || '—';
+      if (verLabel) verLabel.textContent = (a.enabled && a.tnc_version) ? a.tnc_version : '—';
       if (statePill) {{
         const st = t.state || 'DISC';
         statePill.textContent = `STATE: ${{st}}`;
@@ -3542,6 +4223,14 @@ def _render_dashboard(
       if (stEl) stEl.textContent = t.last_status || t.last_id_frame || '—';
       const cntEl = document.getElementById('ardop-counts');
       if (cntEl) cntEl.textContent = `${{c.beacons_tx_total || 0}} / ${{c.sessions_total || 0}}`;
+      const freqEl = document.getElementById('ardop-freq');
+      if (freqEl) freqEl.textContent = fmtHfFreqPair(a.frequency_hz, 0);
+      const wlPill = document.getElementById('ardop-winlink-pill');
+      if (wlPill) {{
+        wlPill.textContent = a.channel_report_enabled ? `WINLINK: ${{a.service_code || 'PUBLIC'}}` : 'WINLINK: OFF';
+        wlPill.className = `badge ${{a.channel_report_enabled ? 'badge-sabm' : 'badge-rr'}}`;
+      }}
+      syncTransportLayout();
     }}
 
     async function refreshArdopStatus() {{
@@ -3585,27 +4274,48 @@ def _render_dashboard(
     function renderChannels(channels) {{
       const tbody = document.getElementById('channels-tbody');
       const badge = document.getElementById('channels-count-badge');
-      const list = Array.isArray(channels) ? channels : [];
-      if (badge) badge.textContent = String(list.length);
+      const footnote = document.getElementById('channels-footnote');
+      const allList = Array.isArray(channels) ? channels : [];
+      const activeList = allList.filter(ch => ch.active !== false);
+      const inactiveCount = allList.length - activeList.length;
+      if (badge) badge.textContent = String(activeList.length);
+      if (footnote) {{
+        if (inactiveCount > 0) {{
+          footnote.textContent = `${{inactiveCount}} inactive/disabled transport channel${{inactiveCount === 1 ? '' : 's'}} not shown in active listings.`;
+          footnote.hidden = false;
+        }} else {{
+          footnote.textContent = '';
+          footnote.hidden = true;
+        }}
+      }}
       if (!tbody) return;
-      if (list.length === 0) {{
-        tbody.innerHTML = '<tr><td colspan="6" class="empty">No online Winlink channels enabled</td></tr>';
+      if (activeList.length === 0) {{
+        tbody.innerHTML = '<tr><td colspan="6" class="empty">No online Winlink channels currently announced</td></tr>';
         return;
       }}
-      tbody.innerHTML = list.map(ch => {{
+      tbody.innerHTML = activeList.map(ch => {{
         const sp = ch.spec || {{}};
-        const freq = sp.frequency_hz ? `${{(sp.frequency_hz / 1000000).toFixed(4)}} MHz` : '—';
+        let freq = '—';
+        if (sp.frequency_hz) {{
+          const ctrMhz = (sp.frequency_hz / 1000000).toFixed(4);
+          if ((ch.transport === 'mercury' || ch.transport === 'ardop') && sp.frequency_hz >= 1500) {{
+            const usbMhz = ((sp.frequency_hz - 1500) / 1000000).toFixed(4);
+            freq = `${{ctrMhz}} MHz ctr · ${{usbMhz}} USB`;
+          }} else {{
+            freq = `${{ctrMhz}} MHz`;
+          }}
+        }}
         const modeTxt = `${{escapeHtml(sp.mode_label || ('Mode ' + sp.mode_code))}} (${{escapeHtml(sp.service_code || 'PUBLIC')}})`;
         let statBadge = '<span class="badge badge-rr">PENDING</span>';
         if (ch.last_error) {{
-          statBadge = `<span class="badge badge-dm" title="${{escapeHtml(ch.last_error)}}">ERROR</span>`;
+          statBadge = `<span class="badge badge-dm" title="${{escapeHtml(ch.last_error)}}">▲ ERROR</span>`;
         }} else if (ch.last_success_ts) {{
           const tStr = new Date(ch.last_success_ts * 1000).toLocaleTimeString();
-          statBadge = `<span class="badge badge-sabm">OK · ${{escapeHtml(tStr)}}</span>`;
+          statBadge = `<span class="badge badge-sabm">● LIVE · ${{escapeHtml(tStr)}}</span>`;
         }}
         const tBadge = fmtTransportBadge({{ transport: ch.transport, bandwidth_hz: null }});
         return `<tr>
-          <th>${{tBadge}}</th>
+          <th scope="row">${{tBadge}}</th>
           <td class="call">${{escapeHtml(sp.callsign || '')}}</td>
           <td class="mono">${{freq}}</td>
           <td class="mono">${{modeTxt}}</td>
@@ -3680,11 +4390,20 @@ def _render_dashboard(
       if (s.channel_report_interval_secs) {{
         cpChannelIntervalMins.value = Math.max(5, Math.round(s.channel_report_interval_secs / 60));
       }}
+      if (typeof s.kiss_enabled === 'boolean') latestGatewayState.kiss_enabled = s.kiss_enabled;
+      if (typeof s.kiss_connected === 'boolean') latestGatewayState.kiss_connected = s.kiss_connected;
+      if (s.kiss_host) latestGatewayState.kiss_host = s.kiss_host;
+      if (s.kiss_port) latestGatewayState.kiss_port = s.kiss_port;
+      if (typeof s.beacon_enabled === 'boolean') latestGatewayState.beacon_enabled = s.beacon_enabled;
+      if (s.beacon_interval_secs) latestGatewayState.beacon_interval_secs = s.beacon_interval_secs;
+      if (typeof s.channel_report_enabled === 'boolean') latestGatewayState.channel_report_enabled = s.channel_report_enabled;
+      if (s.frequency_hz) latestGatewayState.frequency_hz = s.frequency_hz;
+      if (s.baud_rate) latestGatewayState.baud_rate = s.baud_rate;
+      if (s.grid_square) latestGatewayState.grid_square = s.grid_square;
+      if (s.power_watts) latestGatewayState.power_watts = s.power_watts;
       if (s.frequency_hz) {{
         const mhz = s.frequency_hz / 1000000;
         cpFrequencyMhz.value = mhz.toFixed(4);
-        const statFreq = document.getElementById('stat-freq-mhz');
-        if (statFreq) statFreq.textContent = mhz.toFixed(3);
       }}
       if (s.grid_square) {{
         cpGridSquare.value = s.grid_square;
@@ -3693,11 +4412,6 @@ def _render_dashboard(
       }}
       if (s.power_watts) {{
         cpPowerWatts.value = s.power_watts;
-      }}
-      if (s.frequency_hz && s.grid_square) {{
-        const sub = document.getElementById('header-sub');
-        const mhz = (s.frequency_hz / 1000000).toFixed(4);
-        if (sub) sub.textContent = `${{mhz}} MHz · ${{s.baud_rate || 1200}} baud Packet · ${{s.grid_square}}`;
       }}
       if (s.ultra) {{
         applyUltraToForm(s.ultra);
@@ -3714,6 +4428,7 @@ def _render_dashboard(
       if (Array.isArray(s.channels)) {{
         renderChannels(s.channels);
       }}
+      syncTransportLayout();
     }}
 
     headerBeaconToggle.addEventListener('change', async () => {{
@@ -4091,8 +4806,15 @@ def _render_dashboard(
         headerBeaconToggle.checked = data.beacon_enabled;
         beaconStatusPill.className = `badge ${{data.beacon_enabled ? 'badge-sabm' : 'badge-dm'}}`;
         beaconStatusPill.textContent = data.beacon_enabled ? `ON · ${{mins}}m` : 'STOPPED';
+        latestGatewayState.beacon_enabled = data.beacon_enabled;
+        latestGatewayState.beacon_interval_secs = data.beacon_interval_secs || 540;
+      }}
+      if (typeof data.kiss_connected === 'boolean') {{
+        latestGatewayState.kiss_connected = data.kiss_connected;
+        syncTransportLayout();
       }}
     }};
+    syncTransportLayout();
   </script>
 
   <style>

@@ -862,3 +862,90 @@ class TestMercuryArdopAndChannelsWebEndpoints:
                 json={"callsign": "K7NGS-5", "frequency_hz": 144930000, "mode_code": 1200},
             )
         ).status == 503
+
+
+class TestDashboardActiveTransportClarity:
+    def test_safe_inline_json_escapes_script_breakout(self):
+        from rmsgateway.web.app import _safe_inline_json
+
+        raw = _safe_inline_json({"msg": "</script><img src=x>&\x00\n\r\t\u2028\u2029", "flag": False})
+        assert "</script>" not in raw
+        assert "\\u003c/script\\u003e" in raw
+        assert "\\u0026" in raw
+        assert "\\u0000" in raw
+        assert "\n" not in raw
+        assert "\r" not in raw
+        assert "\u2028" not in raw
+        assert "\u2029" not in raw
+        assert '"flag": false' in raw
+
+    def test_active_transports_expanded_and_disabled_collapsed(self):
+        html = _render_dashboard(
+            callsign="K7NGS-5",
+            frequency_hz=144_930_000,
+            grid_square="CN86RX",
+            version="0.1.0",
+            uptime="0h 5m 0s",
+            active_sessions=[],
+            recent_sessions=[],
+            kiss_enabled=True,
+            kiss_connected=True,
+            kiss_host="direwolf.localdomain",
+            kiss_port=8011,
+            mercury_status={
+                "enabled": True,
+                "connected": True,
+                "host": "shack.localdomain",
+                "port": 8750,
+                "data_port": 8751,
+                "bcast_port": 8752,
+                "callsign": "K7NGS-5",
+                "bandwidth_hz": 2300,
+                "frequency_hz": 7_106_500,
+                "dial_frequency_hz": 7_105_000,
+                "power_watts": 25,
+                "service_code": "MERCURY",
+                "channel_report_enabled": True,
+                "beacon_enabled": True,
+                "beacon_mode": "station",
+                "tnc_version": "MERCURY HF v4.9.0 (Mercury v1.9.28)",
+            },
+            ultra_status={"enabled": False, "connected": False, "host": "shack.localdomain", "port": 8950},
+            ardop_status={"enabled": False, "connected": False, "host": "shack.localdomain", "port": 8535},
+        )
+        # Dynamic header subtitle and overview stat show both running transports
+        assert "AX.25 144.9300 MHz (1200 bd) · Mercury 7.1050 MHz USB · CN86RX" in html
+        assert "2 / 4" in html
+        assert "AX.25 · Mercury" in html
+        assert "Disabled Transports (2): ProjectUltra, ARDOP" in html
+
+        # Active container holds AX.25 and Mercury; collapsed <details> holds ProjectUltra and ARDOP
+        active_start = html.index('id="active-transports-container"')
+        inactive_start = html.index('id="inactive-transports-details"')
+        active_slice = html[active_start:inactive_start]
+        inactive_slice = html[inactive_start:]
+        assert 'id="ax25-section"' in active_slice
+        assert 'id="mercury-section"' in active_slice
+        assert 'id="ultra-section"' not in active_slice
+        assert 'id="ardop-section"' not in active_slice
+        assert 'id="ultra-section"' in inactive_slice
+        assert 'id="ardop-section"' in inactive_slice
+
+    @pytest.mark.asyncio
+    async def test_settings_includes_kiss_connection_fields(self):
+        from aiohttp.test_utils import TestClient, TestServer
+
+        cfg = _make_config()
+        cfg.direwolf.host = "direwolf.localdomain"
+        cfg.direwolf.port = 8011
+        kiss = MagicMock()
+        kiss.is_connected = True
+        app_obj = WebApp(cfg, [], kiss=kiss)
+        async with TestClient(TestServer(app_obj._app)) as client:
+            resp = await client.get("/api/settings")
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["kiss_enabled"] is True
+            assert data["kiss_connected"] is True
+            assert data["kiss_host"] == "direwolf.localdomain"
+            assert data["kiss_port"] == 8011
