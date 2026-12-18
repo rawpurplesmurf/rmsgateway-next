@@ -69,6 +69,7 @@ These values are reported to the Winlink station database every 30 minutes, equi
 | `GATEWAY_ANTENNA_HEIGHT_FT` | | `20` | Antenna height above average terrain in feet. |
 | `GATEWAY_ANTENNA_GAIN_DB` | | `0` | Antenna gain in dBd. |
 | `GATEWAY_ANTENNA_DIRECTION` | | `0` | Antenna direction in degrees (0 = omnidirectional). |
+| `BAND_PLAN_REGION` | | `US` | Band-plan compliance guardrail region: `US` (default, strictly enforces FCC 47 CFR § 97.221(b) ACDS subbands, `<= 2.8 kHz` HF cap, `<= 500 Hz` / `<= 200 W` on 30m, protected CW/FT8/IBP/APRS/Satellite/Simplex exclusions, and blocks 160m/60m automatic control across startup config, Web API, RF beacons, and `api.winlink.org` reporting) or `NONE` (opt-out for non-US operators). |
 
 ---
 

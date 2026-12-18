@@ -22,7 +22,7 @@ Both transports implement the shared `RFSession` protocol (`src/rmsgateway/trans
 
 ## 2. Online Winlink Public Directory Beaconing (`ChannelReporter`)
 
-Winlink's `/channel/add` API uses the official integer `ModeMappings` enum and always expects **RF Center Frequency in Hz** (for HF USB, `center = USB_dial_hz + 1500`; e.g., `7.1050 MHz` USB dial = `7106500 Hz` center).
+Winlink's `/channel/add` API uses the official integer `ModeMappings` enum and always expects **RF Center Frequency in Hz** (for HF USB, `center = USB_dial_hz + 1500`; e.g., `7.1020 MHz` USB dial = `7103500 Hz` center, keeping a `2300 Hz` emission strictly inside the US FCC 47 CFR § 97.221(b) 40m ACDS subband `7.100–7.105 MHz`).
 
 | Transport | Config Bandwidth / Baud | Winlink `Mode` Enum | Winlink `Baud` | Default `ServiceCode` |
 |---|---|---|---|---|
@@ -58,7 +58,7 @@ Winlink's `/channel/add` API uses the official integer `ModeMappings` enum and a
 
 ## 4. Configuration Recipes
 
-### Mercury on FT-991 (`shack.localdomain:8750/8751/8752`, 40m 7.1050 MHz USB Dial)
+### Mercury on FT-991 (`shack.localdomain:8750/8751/8752`, 40m 7.1020 MHz USB Dial)
 
 ```ini
 MERCURY_ENABLED=true
@@ -70,7 +70,7 @@ MERCURY_BANDWIDTH_HZ=2300
 MERCURY_LISTEN=true
 MERCURY_CWID=true
 MERCURY_BUSY_DETECT=false
-MERCURY_FREQUENCY_HZ=7106500
+MERCURY_FREQUENCY_HZ=7103500
 MERCURY_POWER_WATTS=25
 MERCURY_SERVICE_CODE=MERCURY
 MERCURY_CHANNEL_REPORT_ENABLED=true
@@ -80,7 +80,7 @@ MERCURY_BEACON_INTERVAL_SECS=900
 MERCURY_RIG_GROUP=ft991
 ```
 
-### ARDOP on FT-991 (`shack.localdomain:8535/8536`, 40m 7.1050 MHz USB Dial)
+### ARDOP on FT-991 (`shack.localdomain:8535/8536`, 40m 7.1020 MHz USB Dial)
 
 ```ini
 ARDOP_ENABLED=true
@@ -93,7 +93,7 @@ ARDOP_ARQ_TIMEOUT_SECS=90
 ARDOP_CWID=TRUE
 ARDOP_BUSYDET=5
 ARDOP_LISTEN=true
-ARDOP_FREQUENCY_HZ=7106500
+ARDOP_FREQUENCY_HZ=7103500
 ARDOP_POWER_WATTS=25
 ARDOP_SERVICE_CODE=PUBLIC
 ARDOP_CHANNEL_REPORT_ENABLED=true
@@ -125,7 +125,7 @@ curl -s -X POST https://rms.microk8s.internal/api/channel/report \
 # Delete a stale or test Winlink channel listing
 curl -s -X POST https://rms.microk8s.internal/api/channel/delete \
   -H 'Content-Type: application/json' \
-  -d '{"callsign":"K7NGS-5","frequency_hz":7106500,"mode_code":50}'
+  -d '{"callsign":"K7NGS-5","frequency_hz":7103500,"mode_code":50}'
 ```
 
 ---

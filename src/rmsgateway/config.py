@@ -27,6 +27,11 @@ from rmsgateway.ardop import (
     VALID_ARDOP_CWID,
     parse_aux_callsigns,
 )
+from rmsgateway.band_plan import (
+    VALID_BAND_PLAN_REGIONS,
+    BandPlanViolationError,
+    validate_gateway_frequency,
+)
 from rmsgateway.mercury import (
     DEFAULT_MERCURY_BCAST_PORT,
     DEFAULT_MERCURY_BEACON_INTERVAL_SECS,
@@ -69,6 +74,15 @@ def _opt(key: str, default: str) -> str:
     return os.environ.get(key, default)
 
 
+def _band_plan_region_from_env() -> str:
+    raw = _opt("BAND_PLAN_REGION", "US").strip().upper() or "US"
+    if raw not in VALID_BAND_PLAN_REGIONS:
+        raise ValueError(
+            f"BAND_PLAN_REGION must be one of {sorted(VALID_BAND_PLAN_REGIONS)}, got {raw!r}"
+        )
+    return raw
+
+
 @dataclass
 class GatewayConfig:
     """Core gateway identity and credentials."""
@@ -84,22 +98,40 @@ class GatewayConfig:
     antenna_direction: int
     service_code: str = "PUBLIC"
     hours: str = "00-23"
+    band_plan_region: str = "US"
 
     @classmethod
     def from_env(cls) -> GatewayConfig:
         rf_call = _req("GATEWAY_CALLSIGN").upper()
+        freq_hz = int(_opt("GATEWAY_FREQUENCY_HZ", "144900000"))
+        baud_rate = int(_opt("GATEWAY_BAUD_RATE", "1200"))
+        power_watts = int(_opt("GATEWAY_POWER_WATTS", "50"))
+        region = _band_plan_region_from_env()
+        kiss_enabled = _opt_bool("KISS_ENABLED", True)
+        if kiss_enabled:
+            check = validate_gateway_frequency(
+                freq_hz,
+                transport="ax25",
+                baud_rate=baud_rate,
+                power_watts=power_watts,
+                region=region,
+                require_frequency=True,
+            )
+            if not check.valid:
+                raise BandPlanViolationError(check)
         return cls(
             callsign=rf_call,
             cms_password=_req("CMS_PASSWORD"),
             grid_square=_opt("GATEWAY_GRID_SQUARE", "AA00").upper(),
-            frequency_hz=int(_opt("GATEWAY_FREQUENCY_HZ", "144900000")),
-            baud_rate=int(_opt("GATEWAY_BAUD_RATE", "1200")),
-            power_watts=int(_opt("GATEWAY_POWER_WATTS", "50")),
+            frequency_hz=freq_hz,
+            baud_rate=baud_rate,
+            power_watts=power_watts,
             antenna_height_ft=int(_opt("GATEWAY_ANTENNA_HEIGHT_FT", "20")),
             antenna_gain_db=int(_opt("GATEWAY_ANTENNA_GAIN_DB", "0")),
             antenna_direction=int(_opt("GATEWAY_ANTENNA_DIRECTION", "0")),
             service_code=_opt("GATEWAY_SERVICE_CODE", "PUBLIC").strip().upper() or "PUBLIC",
             hours=_opt("GATEWAY_HOURS", "00-23").strip() or "00-23",
+            band_plan_region=region,
         )
 
 
@@ -242,8 +274,27 @@ class MercuryConfig:
             min(MAX_MERCURY_BEACON_INTERVAL_SECS, raw_interval),
         )
 
+        enabled = _opt_bool("MERCURY_ENABLED", False)
+        freq_hz = max(0, int(_opt("MERCURY_FREQUENCY_HZ", "0")))
+        clamped_power = max(0, power_watts)
+        ch_report = _opt_bool("MERCURY_CHANNEL_REPORT_ENABLED", False)
+        beacon_on = _opt_bool("MERCURY_BEACON_ENABLED", False)
+        region = _band_plan_region_from_env()
+        require_freq = bool(enabled and (ch_report or beacon_on))
+        if enabled or ch_report or beacon_on:
+            check = validate_gateway_frequency(
+                freq_hz,
+                transport="mercury",
+                bandwidth_hz=raw_bw,
+                power_watts=clamped_power,
+                region=region,
+                require_frequency=require_freq,
+            )
+            if not check.valid:
+                raise BandPlanViolationError(check)
+
         return cls(
-            enabled=_opt_bool("MERCURY_ENABLED", False),
+            enabled=enabled,
             host=_opt("MERCURY_HOST", "127.0.0.1").strip() or "127.0.0.1",
             port=raw_port,
             data_port=data_port,
@@ -254,11 +305,11 @@ class MercuryConfig:
             listen_enabled=_opt_bool("MERCURY_LISTEN", True),
             cwid=_opt_bool("MERCURY_CWID", True),
             busy_detect=_opt_bool("MERCURY_BUSY_DETECT", False),
-            frequency_hz=max(0, int(_opt("MERCURY_FREQUENCY_HZ", "0"))),
-            power_watts=max(0, power_watts),
+            frequency_hz=freq_hz,
+            power_watts=clamped_power,
             service_code=_opt("MERCURY_SERVICE_CODE", "MERCURY").strip().upper() or "MERCURY",
-            channel_report_enabled=_opt_bool("MERCURY_CHANNEL_REPORT_ENABLED", False),
-            beacon_enabled=_opt_bool("MERCURY_BEACON_ENABLED", False),
+            channel_report_enabled=ch_report,
+            beacon_enabled=beacon_on,
             beacon_mode=beacon_mode,
             beacon_interval_secs=interval,
             rig_group=_opt("MERCURY_RIG_GROUP", "").strip(),
@@ -343,8 +394,27 @@ class ArdopConfig:
             min(MAX_ARDOP_BEACON_INTERVAL_SECS, raw_interval),
         )
 
+        enabled = _opt_bool("ARDOP_ENABLED", False)
+        freq_hz = max(0, int(_opt("ARDOP_FREQUENCY_HZ", "0")))
+        clamped_power = max(0, power_watts)
+        ch_report = _opt_bool("ARDOP_CHANNEL_REPORT_ENABLED", False)
+        beacon_on = _opt_bool("ARDOP_BEACON_ENABLED", False)
+        region = _band_plan_region_from_env()
+        require_freq = bool(enabled and (ch_report or beacon_on))
+        if enabled or ch_report or beacon_on:
+            check = validate_gateway_frequency(
+                freq_hz,
+                transport="ardop",
+                arq_bw=arq_bw,
+                power_watts=clamped_power,
+                region=region,
+                require_frequency=require_freq,
+            )
+            if not check.valid:
+                raise BandPlanViolationError(check)
+
         return cls(
-            enabled=_opt_bool("ARDOP_ENABLED", False),
+            enabled=enabled,
             host=_opt("ARDOP_HOST", "127.0.0.1").strip() or "127.0.0.1",
             port=raw_port,
             data_port=data_port,
@@ -357,11 +427,11 @@ class ArdopConfig:
             busydet=busydet,
             drivelevel=drivelevel,
             listen_enabled=_opt_bool("ARDOP_LISTEN", True),
-            frequency_hz=max(0, int(_opt("ARDOP_FREQUENCY_HZ", "0"))),
-            power_watts=max(0, power_watts),
+            frequency_hz=freq_hz,
+            power_watts=clamped_power,
             service_code=_opt("ARDOP_SERVICE_CODE", "PUBLIC").strip().upper() or "PUBLIC",
-            channel_report_enabled=_opt_bool("ARDOP_CHANNEL_REPORT_ENABLED", False),
-            beacon_enabled=_opt_bool("ARDOP_BEACON_ENABLED", False),
+            channel_report_enabled=ch_report,
+            beacon_enabled=beacon_on,
             beacon_interval_secs=interval,
             rig_group=_opt("ARDOP_RIG_GROUP", "").strip(),
         )

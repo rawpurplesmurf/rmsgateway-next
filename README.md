@@ -22,7 +22,7 @@ The gateway operates as a **transparent B2F proxy**: it accepts connected-mode s
 - **Multi-transport Winlink channel directory reporting** — reports active AX.25 (`Mode=0..5`), Mercury (`Mode=50/53/54`, `ServiceCode=MERCURY`), and ARDOP (`Mode=40..45`) channels to `api.winlink.org/channel/add?format=json`, supports clean deregistration via `/channel/delete?format=json`, and scrubs `CMS_API_KEY` from all logs
 - **Shared-rig TX coordination (`SharedRigInterlock`)** — optional `*_RIG_GROUP` arbitration preventing overlapping beacons or transmissions when multiple modems share a single transceiver
 - **Transport-agnostic B2F proxy** — unified `RFSession` abstraction pumping raw bytes between any RF transport and Winlink CMS without B2F re-parsing
-- **Station identification** — FCC Part 97.119 plaintext AX.25 UI beacon on VHF/UHF, Mercury `CWID` + `STATION LAYOUT=2` on HF, and ARDOP `IDFrame` / `SENDID` + `CWID` on HF
+- **Station identification & FCC Part 97 § 97.221(b) cross-band guardrails** — FCC Part 97.119 plaintext AX.25 UI beacon on VHF/UHF, Mercury `CWID` + `STATION LAYOUT=2` on HF, ARDOP `IDFrame` / `SENDID` + `CWID` on HF, and strict US FCC Part 97 ACDS frequency/bandwidth/power validation across every amateur band (`160m`–`70cm`, `BAND_PLAN_REGION=US` default, `NONE` opt-out for non-US operators) enforced at startup, REST API reconfiguration, RF beacon transmit, and Winlink directory registration
 - **Live web dashboard & observability** — dark-mode `aiohttp` dashboard with AX.25, ProjectUltra, Mercury, ARDOP, and Online Winlink Channels cards, live Control Panel modal, Server-Sent Events (SSE), Prometheus `/metrics`, and optional OpenTelemetry + Pyroscope instrumentation
 - **Graceful shutdown** — `SIGINT`/`SIGTERM` drains and closes active AX.25, ProjectUltra, Mercury, and ARDOP sessions cleanly
 
@@ -68,6 +68,7 @@ Core gateway variables:
 | `CMS_API_KEY` | `your-api-key` | Winlink API key (required only when any `*_CHANNEL_REPORT_ENABLED=true`) |
 | `GATEWAY_GRID_SQUARE` | `DN70aa` | 6-char Maidenhead grid square |
 | `GATEWAY_FREQUENCY_HZ` | `144930000` | VHF/UHF operating frequency in Hz (for AX.25 channel reporting) |
+| `BAND_PLAN_REGION` | `US` | Band-plan guardrail region (`US` enforces FCC 47 CFR § 97.221(b) ACDS limits across `160m`–`70cm`; set `NONE` outside the US) |
 
 See [`.env.example`](.env.example) and [`docs/configuration.md`](docs/configuration.md) for the complete reference.
 
@@ -108,7 +109,7 @@ MERCURY_CALLSIGN=N0CALL-10
 MERCURY_BANDWIDTH_HZ=2300        # 500, 2300, or 2750
 MERCURY_CWID=true                # plain-ASCII Station ID on Mercury 1.9.28+
 MERCURY_LISTEN=true
-MERCURY_FREQUENCY_HZ=7106500     # Winlink center freq (7.1050 MHz USB dial + 1.5 kHz)
+MERCURY_FREQUENCY_HZ=7103500     # Winlink center freq (7.1020 MHz USB dial + 1.5 kHz; FCC § 97.221(b) ACDS)
 MERCURY_POWER_WATTS=25
 MERCURY_SERVICE_CODE=MERCURY
 MERCURY_CHANNEL_REPORT_ENABLED=true
@@ -130,7 +131,7 @@ ARDOP_ARQ_BW=2000MAX             # 200MAX, 500MAX, 1000MAX, 2000MAX, or *FORCED
 ARDOP_CWID=TRUE                  # TRUE, ONOFF, or FALSE
 ARDOP_BUSYDET=5
 ARDOP_LISTEN=true
-ARDOP_FREQUENCY_HZ=7106500       # Winlink center freq (7.1050 MHz USB dial + 1.5 kHz)
+ARDOP_FREQUENCY_HZ=7103500       # Winlink center freq (7.1020 MHz USB dial + 1.5 kHz; FCC § 97.221(b) ACDS)
 ARDOP_POWER_WATTS=25
 ARDOP_SERVICE_CODE=PUBLIC
 ARDOP_CHANNEL_REPORT_ENABLED=true
@@ -178,6 +179,7 @@ Open the web dashboard at `http://localhost:8080`.
 rmsgateway-next/
 ├── src/rmsgateway/
 │   ├── __init__.py         # Package version
+│   ├── band_plan.py        # Cross-band US FCC Part 97 § 97.221(b) ACDS frequency/bandwidth/power validator
 │   ├── config.py           # Typed config loaded from .env (Gateway, Direwolf, Ultra, Mercury, ARDOP, CMS, Web)
 │   ├── main.py             # Entry point — multi-transport dispatcher & graceful shutdown
 │   ├── transport.py        # Transport-agnostic RFSession protocol (AX.25, Ultra, Mercury, ARDOP)

@@ -30,6 +30,11 @@ from typing import Any
 
 from opentelemetry.trace import Status, StatusCode
 
+from rmsgateway.band_plan import (
+    VALID_BAND_PLAN_REGIONS,
+    BandPlanViolationError,
+    validate_gateway_frequency,
+)
 from rmsgateway.event_log import EventLog
 from rmsgateway.interlock import SharedRigInterlock
 from rmsgateway.mercury import (
@@ -105,6 +110,7 @@ class MercuryClient:
         beacon_interval_secs: int = DEFAULT_MERCURY_BEACON_INTERVAL_SECS,
         rig_group: str = "",
         enabled: bool = False,
+        band_plan_region: str = "US",
         interlock: SharedRigInterlock | None = None,
         on_session: Callable[[MercurySession], None] | None = None,
         event_log: EventLog | None = None,
@@ -142,6 +148,8 @@ class MercuryClient:
         )
         self.rig_group = rig_group.strip()
         self.enabled = bool(enabled)
+        norm_region = str(band_plan_region or "US").strip().upper()
+        self.band_plan_region = norm_region if norm_region in VALID_BAND_PLAN_REGIONS else "US"
 
         self.interlock = interlock or SharedRigInterlock()
         self.on_session = on_session
@@ -230,6 +238,16 @@ class MercuryClient:
     def get_status(self) -> dict[str, Any]:
         """Return a thread-safe JSON-serializable status snapshot for Web UI & metrics."""
         counters = self.get_counters()
+        bp = validate_gateway_frequency(
+            self.frequency_hz,
+            transport="mercury",
+            bandwidth_hz=self.bandwidth_hz,
+            power_watts=self.power_watts,
+            region=self.band_plan_region,
+            require_frequency=bool(
+                self.enabled and (self.channel_report_enabled or self.beacon_enabled)
+            ),
+        )
         return {
             "enabled": self.enabled,
             "connected": self.is_connected,
@@ -258,6 +276,8 @@ class MercuryClient:
             "beacon_mode": self.beacon_mode,
             "beacon_interval_secs": self.beacon_interval_secs,
             "rig_group": self.rig_group,
+            "band_plan_region": self.band_plan_region,
+            "band_plan": bp.to_dict(),
             "tnc_version": self._tnc_version,
             "last_error": self._last_error,
             "active_remote": self._active_session.remote if self._active_session else None,
@@ -389,6 +409,16 @@ class MercuryClient:
             return False, "RF channel is busy"
         if self.interlock.is_rig_busy(self.rig_group, exclude_transport="mercury"):
             return False, f"Shared rig group '{self.rig_group}' is busy"
+        bp = validate_gateway_frequency(
+            self.frequency_hz,
+            transport="mercury",
+            bandwidth_hz=self.bandwidth_hz,
+            power_watts=self.power_watts,
+            region=self.band_plan_region,
+            require_frequency=True,
+        )
+        if not bp.valid:
+            return False, bp.error or "Frequency violates FCC band plan"
         return True, ""
 
     async def _send_bcast_kiss_frame(self, kiss_frame: bytes) -> None:
@@ -643,6 +673,24 @@ class MercuryClient:
         new_beacon_enabled = self.beacon_enabled if beacon_enabled is None else bool(beacon_enabled)
         new_rig_group = self.rig_group if rig_group is None else rig_group.strip()
         new_enabled = self.enabled if enabled is None else bool(enabled)
+
+        require_freq = bool(new_enabled and (new_ch_report or new_beacon_enabled))
+        if (
+            new_enabled
+            or new_ch_report
+            or new_beacon_enabled
+            or (frequency_hz is not None and new_freq > 0)
+        ):
+            bp = validate_gateway_frequency(
+                new_freq,
+                transport="mercury",
+                bandwidth_hz=new_bw,
+                power_watts=new_power,
+                region=self.band_plan_region,
+                require_frequency=require_freq,
+            )
+            if not bp.valid:
+                raise BandPlanViolationError(bp)
 
         endpoint_changed = (
             new_enabled != self.enabled

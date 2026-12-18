@@ -149,6 +149,11 @@ class Gateway:
                 event_log=self.event_log,
             )
 
+        raw_region = getattr(config.gateway, "band_plan_region", "US")
+        band_plan_region = (
+            raw_region if isinstance(raw_region, str) and raw_region.strip() else "US"
+        )
+
         mercury_cfg = getattr(config, "mercury", None)
         if is_mercury_config(mercury_cfg):
             self.mercury = MercuryClient(
@@ -172,6 +177,7 @@ class Gateway:
                 beacon_interval_secs=mercury_cfg.beacon_interval_secs,
                 rig_group=mercury_cfg.rig_group,
                 enabled=mercury_cfg.enabled,
+                band_plan_region=band_plan_region,
                 interlock=self.interlock,
                 on_session=self._on_mercury_session_sync,
                 event_log=self.event_log,
@@ -183,6 +189,7 @@ class Gateway:
                 callsign=config.gateway.callsign,
                 grid_square=config.gateway.grid_square,
                 enabled=False,
+                band_plan_region=band_plan_region,
                 interlock=self.interlock,
                 on_session=self._on_mercury_session_sync,
                 event_log=self.event_log,
@@ -211,6 +218,7 @@ class Gateway:
                 beacon_interval_secs=ardop_cfg.beacon_interval_secs,
                 rig_group=ardop_cfg.rig_group,
                 enabled=ardop_cfg.enabled,
+                band_plan_region=band_plan_region,
                 interlock=self.interlock,
                 on_session=self._on_ardop_session_sync,
                 event_log=self.event_log,
@@ -222,6 +230,7 @@ class Gateway:
                 callsign=config.gateway.callsign,
                 grid_square=config.gateway.grid_square,
                 enabled=False,
+                band_plan_region=band_plan_region,
                 interlock=self.interlock,
                 on_session=self._on_ardop_session_sync,
                 event_log=self.event_log,

@@ -197,7 +197,7 @@ async def test_ardop_bootstrap_sendid_and_controls() -> None:
         cwid="TRUE",
         busydet=5,
         drivelevel=90,
-        frequency_hz=7_106_500,
+        frequency_hz=7_103_500,
         beacon_enabled=True,
         rig_group="ft991",
         enabled=True,

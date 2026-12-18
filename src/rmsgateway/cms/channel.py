@@ -48,6 +48,7 @@ import aiohttp
 from opentelemetry.trace import Status, StatusCode
 
 from rmsgateway import __version__
+from rmsgateway.band_plan import BandPlanResult, validate_gateway_frequency
 from rmsgateway.config import Config, is_ardop_config, is_mercury_config
 from rmsgateway.event_log import EventLog
 from rmsgateway.telemetry import trace_operation
@@ -530,7 +531,59 @@ class ChannelReporter:
                 st.last_error = error
                 st.failures_total += 1
 
+    def _validate_spec_band_plan(self, spec: ChannelSpec) -> BandPlanResult:
+        raw_region = getattr(self.cfg.gateway, "band_plan_region", "US")
+        region = raw_region if isinstance(raw_region, str) and raw_region.strip() else "US"
+        bw_hz: int | None = None
+        arq_bw: str | None = None
+        if spec.transport == "mercury":
+            bw_map = {53: 500, 50: 2300, 54: 2750}
+            bw_hz = bw_map.get(spec.mode_code, 2300)
+        elif spec.transport == "ardop":
+            arq_map = {
+                40: "200MAX",
+                41: "500MAX",
+                42: "1000MAX",
+                43: "2000MAX",
+                44: "2000FM",
+                45: "FMWIDE",
+            }
+            arq_bw = arq_map.get(spec.mode_code, "2000MAX")
+        return validate_gateway_frequency(
+            spec.frequency_hz,
+            transport=spec.transport,
+            bandwidth_hz=bw_hz,
+            arq_bw=arq_bw,
+            baud_rate=spec.baud if spec.transport == "ax25" else None,
+            power_watts=spec.power_watts,
+            region=region,
+            require_frequency=True,
+        )
+
     async def _report_spec(self, spec: ChannelSpec) -> bool:
+        bp = self._validate_spec_band_plan(spec)
+        if not bp.valid:
+            msg = bp.error or "Frequency violates active band plan"
+            self._record_status(spec, success=False, error=msg)
+            log.warning(
+                "[Channel] Blocked %s (%s) registration on %d Hz: %s",
+                spec.callsign,
+                spec.mode_label,
+                spec.frequency_hz,
+                msg,
+            )
+            if self.event_log is not None:
+                self.event_log.record_channel_reg(
+                    spec.callsign,
+                    spec.frequency_hz,
+                    self.cfg.cms.api_host,
+                    success=False,
+                    error=msg,
+                    mode_label=spec.mode_label,
+                    service_code=spec.service_code,
+                )
+            return False
+
         api_key = str(getattr(self.cfg.cms, "api_key", "") or "")
         if not api_key:
             msg = "CMS_API_KEY is not configured"

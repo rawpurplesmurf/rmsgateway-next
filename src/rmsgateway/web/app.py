@@ -41,6 +41,7 @@ from aiohttp import web
 from rmsgateway import __version__
 from rmsgateway.ardop import DEFAULT_ARDOP_PORT, ArdopTelemetry
 from rmsgateway.ardop.client import ArdopClient
+from rmsgateway.band_plan import BandPlanViolationError, validate_gateway_frequency
 from rmsgateway.cms.channel import HEARTBEAT_INTERVAL, ChannelReporter
 from rmsgateway.config import Config, is_ardop_config, is_mercury_config, is_ultra_config
 from rmsgateway.event_log import EventLog
@@ -197,6 +198,18 @@ class WebApp:
             if isinstance(raw_kiss_port, int) and not isinstance(raw_kiss_port, bool)
             else 8011
         )
+        raw_region = getattr(self.cfg.gateway, "band_plan_region", "US")
+        band_plan_region = (
+            raw_region if isinstance(raw_region, str) and raw_region.strip() else "US"
+        )
+        gw_bp = validate_gateway_frequency(
+            self.cfg.gateway.frequency_hz,
+            transport="ax25",
+            baud_rate=self.cfg.gateway.baud_rate,
+            power_watts=self.cfg.gateway.power_watts,
+            region=band_plan_region,
+            require_frequency=kiss_enabled,
+        )
         return {
             "beacon_enabled": beacon_enabled,
             "beacon_interval_secs": beacon_interval_secs,
@@ -208,6 +221,8 @@ class WebApp:
             "grid_square": self.cfg.gateway.grid_square,
             "power_watts": self.cfg.gateway.power_watts,
             "baud_rate": self.cfg.gateway.baud_rate,
+            "band_plan_region": band_plan_region,
+            "band_plan": gw_bp.to_dict(),
             "kiss_enabled": kiss_enabled,
             "kiss_connected": kiss_connected,
             "kiss_host": kiss_host,
@@ -627,6 +642,15 @@ class WebApp:
 
         try:
             updated = await self.mercury.reconfigure(**kwargs)
+        except BandPlanViolationError as exc:
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "code": "fcc-band-plan-violation",
+                    "band_plan": exc.result.to_dict(),
+                },
+                status=400,
+            )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
@@ -923,6 +947,15 @@ class WebApp:
 
         try:
             updated = await self.ardop.reconfigure(**kwargs)
+        except BandPlanViolationError as exc:
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "code": "fcc-band-plan-violation",
+                    "band_plan": exc.result.to_dict(),
+                },
+                status=400,
+            )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
@@ -1038,7 +1071,13 @@ class WebApp:
         return web.json_response(self._settings_dict())
 
     async def _update_settings(self, request: web.Request) -> web.Response:
-        """Validate and apply runtime gateway, beacon, and channel settings."""
+        """Validate and apply runtime AX.25/Direwolf gateway, beacon, and channel settings.
+
+        Note: This endpoint governs the primary AX.25/Direwolf gateway frequency
+        (``GATEWAY_FREQUENCY_HZ``). HF transport frequencies for Mercury and ARDOP
+        are validated and updated via ``POST /api/mercury/config`` and
+        ``POST /api/ardop/config`` respectively.
+        """
         try:
             payload = await request.json()
         except Exception:
@@ -1164,6 +1203,33 @@ class WebApp:
                     {"error": "power_watts must be between 1 and 1500"}, status=400
                 )
             power_watts = val_pwr
+
+        if frequency_hz is not None or power_watts is not None:
+            raw_region = getattr(self.cfg.gateway, "band_plan_region", "US")
+            region = raw_region if isinstance(raw_region, str) and raw_region.strip() else "US"
+            effective_freq = (
+                frequency_hz if frequency_hz is not None else self.cfg.gateway.frequency_hz
+            )
+            effective_power = (
+                power_watts if power_watts is not None else self.cfg.gateway.power_watts
+            )
+            bp = validate_gateway_frequency(
+                effective_freq,
+                transport="ax25",
+                baud_rate=self.cfg.gateway.baud_rate,
+                power_watts=effective_power,
+                region=region,
+                require_frequency=True,
+            )
+            if not bp.valid:
+                return web.json_response(
+                    {
+                        "error": bp.error or "Frequency violates active band plan",
+                        "code": "fcc-band-plan-violation",
+                        "band_plan": bp.to_dict(),
+                    },
+                    status=400,
+                )
 
         # Apply validated mutations
         if self.station_id is not None and any(

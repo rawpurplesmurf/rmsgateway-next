@@ -263,7 +263,7 @@ class TestMercuryConfig:
             "MERCURY_BANDWIDTH_HZ": "500",
             "MERCURY_CWID": "false",
             "MERCURY_BUSY_DETECT": "true",
-            "MERCURY_FREQUENCY_HZ": "7106500",
+            "MERCURY_FREQUENCY_HZ": "7103500",
             "MERCURY_POWER_WATTS": "25",
             "MERCURY_SERVICE_CODE": "mercury",
             "MERCURY_CHANNEL_REPORT_ENABLED": "true",
@@ -285,7 +285,7 @@ class TestMercuryConfig:
         assert cfg.bandwidth_hz == 500
         assert cfg.cwid is False
         assert cfg.busy_detect is True
-        assert cfg.frequency_hz == 7_106_500
+        assert cfg.frequency_hz == 7_103_500
         assert cfg.power_watts == 25
         assert cfg.channel_report_enabled is True
         assert cfg.beacon_enabled is True
@@ -345,7 +345,7 @@ class TestArdopConfig:
             "ARDOP_CWID": "ONOFF",
             "ARDOP_BUSYDET": "7",
             "ARDOP_DRIVELEVEL": "85",
-            "ARDOP_FREQUENCY_HZ": "7106500",
+            "ARDOP_FREQUENCY_HZ": "7103500",
             "ARDOP_CHANNEL_REPORT_ENABLED": "true",
             "ARDOP_BEACON_ENABLED": "true",
             "ARDOP_BEACON_INTERVAL_SECS": "600",

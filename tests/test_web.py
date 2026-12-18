@@ -653,7 +653,7 @@ class TestMercuryArdopAndChannelsWebEndpoints:
                 host="shack.localdomain",
                 port=8750,
                 callsign="K7NGS-5",
-                frequency_hz=7_106_500,
+                frequency_hz=7_103_500,
             ),
             ardop=ArdopConfig(
                 enabled=False,
@@ -661,14 +661,14 @@ class TestMercuryArdopAndChannelsWebEndpoints:
                 port=8535,
                 callsign="K7NGS-5",
                 grid_square="CN86RX",
-                frequency_hz=7_106_500,
+                frequency_hz=7_103_500,
             ),
         )
         mercury = MercuryClient(
             host="shack.localdomain",
             port=8750,
             callsign="K7NGS-5",
-            frequency_hz=7_106_500,
+            frequency_hz=7_103_500,
             grid_square="CN86RX",
             enabled=False,
         )
@@ -682,7 +682,7 @@ class TestMercuryArdopAndChannelsWebEndpoints:
             port=8535,
             callsign="K7NGS-5",
             grid_square="CN86RX",
-            frequency_hz=7_106_500,
+            frequency_hz=7_103_500,
             enabled=False,
         )
         ardop.set_listen = AsyncMock(return_value=True)
@@ -739,7 +739,7 @@ class TestMercuryArdopAndChannelsWebEndpoints:
                     "callsign": "K7NGS-5",
                     "secondary_callsigns": ["K7NGS-10"],
                     "bandwidth_hz": 500,
-                    "frequency_hz": 7_106_500,
+                    "frequency_hz": 7_103_500,
                     "power_watts": 25,
                     "service_code": "MERCURY",
                     "channel_report_enabled": True,
@@ -788,7 +788,7 @@ class TestMercuryArdopAndChannelsWebEndpoints:
                     "cwid": "TRUE",
                     "busydet": 5,
                     "drivelevel": 80,
-                    "frequency_hz": 7_106_500,
+                    "frequency_hz": 7_103_500,
                     "power_watts": 25,
                     "service_code": "PUBLIC",
                     "channel_report_enabled": True,
@@ -901,8 +901,8 @@ class TestDashboardActiveTransportClarity:
                 "bcast_port": 8752,
                 "callsign": "K7NGS-5",
                 "bandwidth_hz": 2300,
-                "frequency_hz": 7_106_500,
-                "dial_frequency_hz": 7_105_000,
+                "frequency_hz": 7_103_500,
+                "dial_frequency_hz": 7_102_000,
                 "power_watts": 25,
                 "service_code": "MERCURY",
                 "channel_report_enabled": True,
@@ -914,7 +914,7 @@ class TestDashboardActiveTransportClarity:
             ardop_status={"enabled": False, "connected": False, "host": "shack.localdomain", "port": 8535},
         )
         # Dynamic header subtitle and overview stat show both running transports
-        assert "AX.25 144.9300 MHz (1200 bd) · Mercury 7.1050 MHz USB · CN86RX" in html
+        assert "AX.25 144.9300 MHz (1200 bd) · Mercury 7.1020 MHz USB · CN86RX" in html
         assert "2 / 4" in html
         assert "AX.25 · Mercury" in html
         assert "Disabled Transports (2): ProjectUltra, ARDOP" in html

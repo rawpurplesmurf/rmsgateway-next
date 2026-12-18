@@ -219,7 +219,7 @@ async def test_mercury_bootstrap_beacons_and_controls() -> None:
         bandwidth_hz=2300,
         cwid=True,
         busy_detect=True,
-        frequency_hz=7_106_500,
+        frequency_hz=7_103_500,
         grid_square="CN86rx",
         beacon_enabled=True,
         beacon_mode="station",
@@ -251,7 +251,7 @@ async def test_mercury_bootstrap_beacons_and_controls() -> None:
         assert kiss_raw[-1] == KISS_FEND
         decoded = decode_gateway_beacon_frame(kiss_unescape(kiss_raw[2:-1]))
         assert decoded["callsign"] == "K7NGS-5"
-        assert decoded["dial_freq_hz"] == 7_105_000
+        assert decoded["dial_freq_hz"] == 7_102_000
         assert decoded["grid_square"] == "CN86"
         assert decoded["bandwidth_hz"] == 2300
         assert decoded["service_code"] == GW_BEACON_SVC_RMS
